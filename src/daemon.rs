@@ -4,6 +4,7 @@ use std::{
     env,
     fs::{self, File, TryLockError},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -16,15 +17,20 @@ use tokio::{
 };
 
 use crate::{
+    auth::TokenFile,
     config::{Config, Enforcement, NetworkMode},
     environment::{BuildLimits, EnvironmentBuilder},
     files::{check_private_directory, create_private_directory},
+    http::{self, Server, ServerLimits},
     manager::{Manager, SandboxBackend},
     runtime::{Runtime, RuntimeOptions},
 };
 
 /// How often to look for expired shells, which is also how late they may end.
 const EXPIRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How often to look for changed tokens, apart from when a request comes in.
+const TOKEN_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How often to look for unused environments.
 const ENVIRONMENT_INTERVAL: Duration = Duration::from_secs(60);
@@ -74,7 +80,7 @@ impl Daemon {
             environments,
             config.packages.keep_unused,
         ));
-        tracing::info!(state_dir = %state_dir.display(), "ready");
+        tracing::info!(state_dir = %state_dir.display(), "cleaned up the state directory");
         Ok(Self {
             manager,
             maintenance,
@@ -116,10 +122,42 @@ pub async fn run(config: &Config, launcher: PathBuf) -> anyhow::Result<()> {
         // The next start cleans up the rest.
         () = &mut stop => return Ok(()),
     };
-    tracing::warn!("the MCP server isn't implemented yet, so clients can't connect");
-    stop.await;
-    tracing::info!("shutting down");
-    daemon.shut_down().await;
+    let manager = daemon.manager().clone();
+    let tokens = config.auth.tokens_file()?;
+    let tokens = TokenFile::open(tokens, move |clients| manager.set_clients(clients))?;
+    let tokens = Arc::new(tokens);
+    let listener = http::bind(config.http.listen)
+        .await
+        .with_context(|| format!("couldn't listen on {}", config.http.listen))?;
+
+    // Revoked clients lose their shells even if they don't make requests.
+    let refresh = tokio::spawn({
+        let tokens = Arc::clone(&tokens);
+        async move {
+            let mut timer = interval(TOKEN_INTERVAL);
+            loop {
+                timer.tick().await;
+                let tokens = Arc::clone(&tokens);
+                if spawn_blocking(move || tokens.refresh()).await.is_err() {
+                    tracing::error!("checking the tokens failed");
+                }
+            }
+        }
+    });
+    let server = Server::new(
+        daemon.manager().clone(),
+        tokens,
+        config,
+        ServerLimits::default(),
+    );
+    let address = listener.local_addr()?;
+    tracing::info!(url = %format!("http://{address}{}", http::PATH), "ready");
+    let shut_down = async {
+        tracing::info!("shutting down");
+        refresh.abort();
+        daemon.shut_down().await;
+    };
+    server.serve(listener, stop, shut_down).await;
     Ok(())
 }
 

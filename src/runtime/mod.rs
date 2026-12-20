@@ -27,7 +27,8 @@ use crate::{
 
 use runsc::Runsc;
 
-pub use output::StreamOutput;
+pub use bundle::WORKDIR;
+pub use output::{KEEP_OUTPUT, StreamOutput};
 pub use runsc::{Container, ContainerStatus};
 pub use shell::{CommandResult, Ending, MAX_COMMAND, ShellCommand};
 

@@ -6,7 +6,7 @@
 use std::{
     collections::BTreeMap,
     fs, io,
-    net::SocketAddr,
+    net::{Ipv6Addr, SocketAddr},
     path::{Component, Path, PathBuf},
     str::FromStr,
     time::Duration,
@@ -209,6 +209,26 @@ pub enum ConfigError {
     Invalid { path: PathBuf, message: String },
 }
 
+impl Auth {
+    /// Where the tokens are.
+    pub fn tokens_file(&self) -> anyhow::Result<PathBuf> {
+        match &self.tokens_file {
+            Some(path) => Ok(path.clone()),
+            None => Ok(config_directory()?.join("elytra/tokens.toml")),
+        }
+    }
+}
+
+/// The user's configuration directory.
+pub fn config_directory() -> anyhow::Result<PathBuf> {
+    // The XDG specification says to ignore relative paths.
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| Some(std::env::home_dir()?.join(".config")))
+        .ok_or_else(|| anyhow::anyhow!("couldn't find the home directory; pass --config"))
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = fs::read_to_string(path).map_err(|source| ConfigError::Read {
@@ -271,6 +291,27 @@ impl Config {
             "packages.allow only works with packages.policy = \"allowlist\"",
         )?;
 
+        for host in &self.http.allowed_hosts {
+            ensure(
+                is_authority(host),
+                &format!(
+                    "http.allowed_hosts: `{host}` must be a host name, optionally with a port"
+                ),
+            )?;
+        }
+        for origin in &self.http.allowed_origins {
+            let authority = origin
+                .strip_prefix("https://")
+                .or_else(|| origin.strip_prefix("http://"));
+            ensure(
+                authority.is_some_and(is_authority),
+                &format!(
+                    "http.allowed_origins: `{origin}` must be a scheme and a host name, \
+                     optionally with a port, like \"https://example.com\""
+                ),
+            )?;
+        }
+
         ensure(
             self.network.mode == NetworkMode::None || self.mounts.is_empty(),
             "network.mode = \"proxy\" can't be combined with mounts",
@@ -285,6 +326,29 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// Accepts a host name or address, with an optional port, and nothing else.
+fn is_authority(text: &str) -> bool {
+    let (valid_host, port) = match text.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((address, port)) => (address.parse::<Ipv6Addr>().is_ok(), port),
+            None => (false, ""),
+        },
+        None => {
+            let (host, port) = text.find(':').map_or((text, ""), |i| text.split_at(i));
+            let valid = !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'));
+            (valid, port)
+        }
+    };
+    let valid_port = port.is_empty()
+        || port
+            .strip_prefix(':')
+            .is_some_and(|port| port.parse::<u16>().is_ok());
+    valid_host && valid_port
 }
 
 fn duration<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
@@ -458,6 +522,27 @@ mod tests {
         assert_rejected("[limits]\nmax_timeout = \"soon\"", "invalid duration");
         assert_rejected("[sandbox]\nplatform = \"ptrace\"", "unknown variant");
         assert_rejected("[packages]\nextra = [\"a b\"]", "invalid package name");
+    }
+
+    #[test]
+    fn rejects_malformed_hosts_and_origins() {
+        let hosts = |list: &str| load(&format!("[http]\nallowed_hosts = [{list}]"));
+        assert!(hosts(r#""a.example", "a.example:8080", "[::1]:80", "10.0.0.1""#).is_ok());
+        for host in ["", "a/b", "http://a", "a:b", "a:", "::1", "[::1", "a b"] {
+            assert!(hosts(&format!("{host:?}")).is_err(), "{host}");
+        }
+        let origins = |list: &str| load(&format!("[http]\nallowed_origins = [{list}]"));
+        assert!(origins(r#""https://a.example", "http://localhost:3000""#).is_ok());
+        for origin in [
+            "a.example",
+            "https://",
+            "https://a/",
+            "ftp://a",
+            "https://a:*",
+            "null",
+        ] {
+            assert!(origins(&format!("{origin:?}")).is_err(), "{origin}");
+        }
     }
 
     #[test]

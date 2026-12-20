@@ -2,7 +2,12 @@ use std::{env, ffi::OsString, io, path::PathBuf, process::ExitCode};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use elytra::{config::Config, daemon, runtime::launch};
+use elytra::{
+    auth::{self, ClientName},
+    config::{Config, config_directory},
+    daemon,
+    runtime::launch,
+};
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 
 #[derive(Parser)]
@@ -40,11 +45,11 @@ enum Command {
 #[derive(Subcommand)]
 enum TokenCommand {
     /// Create a token for a client and print it once
-    Create { client: String },
+    Create { client: ClientName },
     /// List the clients that have tokens
     List,
-    /// Revoke a client's token
-    Revoke { client: String },
+    /// Revoke a client's token, and end its shells
+    Revoke { client: ClientName },
 }
 
 fn main() -> ExitCode {
@@ -56,7 +61,8 @@ fn main() -> ExitCode {
         .with_env_filter(
             EnvFilter::builder()
                 .with_default_directive(LevelFilter::INFO.into())
-                .from_env_lossy(),
+                // rmcp reports every request at this level.
+                .parse_lossy(env::var("RUST_LOG").unwrap_or_else(|_| "info,rmcp=warn".into())),
         )
         .init();
 
@@ -70,17 +76,42 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
-    let name = match cli.command {
+    let command = match cli.command {
         // This must stay ahead of anything that could start a thread.
         Command::Launch { view, command } => match launch::launch(&view, &command)? {},
-        Command::Daemon => return run_daemon(&load_config(cli.config)?),
-        Command::Token(TokenCommand::Create { .. }) => "token create",
-        Command::Token(TokenCommand::List) => "token list",
-        Command::Token(TokenCommand::Revoke { .. }) => "token revoke",
-        Command::Doctor => "doctor",
+        command => command,
     };
-    load_config(cli.config)?;
-    bail!("`elytra {name}` isn't implemented yet");
+    let config = load_config(cli.config)?;
+    match command {
+        Command::Launch { .. } => bail!("unreachable"),
+        Command::Daemon => run_daemon(&config),
+        Command::Token(command) => run_token(&config, command),
+        Command::Doctor => bail!("`elytra doctor` isn't implemented yet"),
+    }
+}
+
+fn run_token(config: &Config, command: TokenCommand) -> anyhow::Result<()> {
+    let path = config.auth.tokens_file()?;
+    match command {
+        TokenCommand::Create { client } => {
+            let token = auth::create(&path, &client)?;
+            println!("{token}");
+            eprintln!(
+                "This is the only time the token is shown. Clients send it in the header \
+                 `Authorization: Bearer <token>`."
+            );
+        }
+        TokenCommand::List => {
+            for (client, created) in auth::list(&path)? {
+                println!("{client}\t{created}");
+            }
+        }
+        TokenCommand::Revoke { client } => {
+            auth::revoke(&path, &client)?;
+            eprintln!("Revoked. A running daemon ends the client's shells within a second.");
+        }
+    }
+    Ok(())
 }
 
 fn run_daemon(config: &Config) -> anyhow::Result<()> {
@@ -107,11 +138,5 @@ fn load_config(path: Option<PathBuf>) -> anyhow::Result<Config> {
 }
 
 fn default_config_path() -> anyhow::Result<PathBuf> {
-    // The XDG specification says to ignore relative paths.
-    let directory = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| Some(env::home_dir()?.join(".config")))
-        .context("couldn't find the home directory; pass --config")?;
-    Ok(directory.join("elytra/config.toml"))
+    Ok(config_directory()?.join("elytra/config.toml"))
 }

@@ -17,8 +17,8 @@ use std::{
     collections::BTreeSet,
     env, fs,
     io::{BufRead, BufReader, Read},
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    path::Path,
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -28,87 +28,14 @@ use elytra::{
     manager::{ClientId, CommandRequest, Manager, ManagerError, SandboxBackend},
     runtime::CommandResult,
 };
-use tempfile::TempDir;
 
-use common::sandbox::{ELYTRA, assert_exit, can_run_sandboxes, host_processes};
+use common::{
+    daemon::{Setup, names},
+    sandbox::{ELYTRA, assert_exit, host_processes},
+};
 
 /// Tells `victim` which configuration to use.
 const VICTIM: &str = "ELYTRA_TEST_VICTIM";
-
-/// A configuration file and the state directory it names.
-struct Setup {
-    directory: TempDir,
-}
-
-impl Setup {
-    /// Returns `None` if the test can't run here.
-    fn new(sandbox_settings: &str) -> Option<Self> {
-        if !can_run_sandboxes() {
-            return None;
-        }
-        let setup = Self {
-            directory: tempfile::tempdir().unwrap(),
-        };
-        let config = format!(
-            "[daemon]\nstate_dir = {:?}\n[limits]\nenforcement = \"none\"\n[sandbox]\n{sandbox_settings}",
-            setup.state()
-        );
-        fs::write(setup.config(), config).unwrap();
-        Some(setup)
-    }
-
-    fn config(&self) -> PathBuf {
-        self.directory.path().join("config.toml")
-    }
-
-    fn state(&self) -> PathBuf {
-        self.directory.path().join("state")
-    }
-
-    async fn start(&self) -> Daemon {
-        let config = Config::load(&self.config()).unwrap();
-        Daemon::start(&config, ELYTRA.into()).await.unwrap()
-    }
-
-    /// Starts the real program and waits until it is ready.
-    fn spawn(&self) -> Child {
-        let mut daemon = Command::new(ELYTRA)
-            .arg("daemon")
-            .arg("--config")
-            .arg(self.config())
-            .env("NO_COLOR", "1")
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stderr = BufReader::new(daemon.stderr.as_mut().unwrap());
-        let mut log = Vec::new();
-        for line in stderr.lines().map_while(Result::ok) {
-            if line.contains(" ready ") {
-                return daemon;
-            }
-            log.push(line);
-        }
-        let status = daemon.wait().unwrap();
-        panic!("the daemon didn't start: {status}: {log:#?}");
-    }
-
-    fn assert_no_sandboxes(&self) {
-        assert_eq!(host_processes(&self.state(), None), BTreeSet::new());
-        assert_eq!(names(&self.state().join("sandboxes")), [] as [String; 0]);
-        let records = names(&self.state().join("runsc"));
-        assert!(
-            !records.iter().any(|name| name.contains("sandbox")),
-            "{records:?}"
-        );
-    }
-}
-
-fn names(directory: &Path) -> Vec<String> {
-    fs::read_dir(directory)
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .collect()
-}
 
 fn client() -> ClientId {
     ClientId::new("client")
@@ -205,10 +132,10 @@ async fn cleans_up_after_a_crash() {
         // Environments are worth keeping.
         assert_eq!(names(&setup.state().join("envs")).len(), 1);
 
-        let pid = daemon.id().to_string();
+        let pid = daemon.child.id().to_string();
         let status = Command::new("kill").arg(pid).status().unwrap();
         assert!(status.success());
-        assert!(daemon.wait().unwrap().success());
+        assert!(daemon.child.wait().unwrap().success());
         setup.assert_no_sandboxes();
     }
 }
@@ -252,7 +179,7 @@ async fn only_one_daemon_can_use_a_state_directory() {
 
 #[tokio::test]
 async fn idle_shells_expire() {
-    let Some(setup) = Setup::new("idle_timeout = \"3s\"") else {
+    let Some(setup) = Setup::new("[sandbox]\nidle_timeout = \"3s\"") else {
         return;
     };
     let daemon = setup.start().await;

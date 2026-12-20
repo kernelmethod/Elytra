@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::{environment::Environment, files::create_private_directory};
 
 /// The initial working directory.
-const WORKDIR: &str = "/workspace";
+pub const WORKDIR: &str = "/workspace";
 
 const HOME: &str = "/root";
 

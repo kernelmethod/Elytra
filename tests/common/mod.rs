@@ -1,5 +1,7 @@
 //! Shared by the integration tests.
 
+#[allow(dead_code, reason = "not every test uses the daemon")]
+pub mod daemon;
 #[allow(dead_code, reason = "not every test uses sandboxes")]
 pub mod sandbox;
 

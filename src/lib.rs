@@ -13,9 +13,12 @@
     )
 )]
 
+pub mod auth;
 pub mod config;
 pub mod daemon;
 pub mod environment;
 mod files;
+pub mod http;
 pub mod manager;
+pub mod mcp;
 pub mod runtime;

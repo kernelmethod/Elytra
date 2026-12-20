@@ -7,6 +7,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 /// How much of the start, and of the end, of each stream is kept.
 const KEEP: usize = 32 * 1024;
 
+/// How much of each stream is kept altogether.
+pub const KEEP_OUTPUT: usize = KEEP * 2;
+
 /// What a command wrote to one stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StreamOutput {

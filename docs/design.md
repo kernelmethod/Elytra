@@ -2,7 +2,7 @@
 
 Elytra is an MCP server that gives an LLM a shell inside a gVisor sandbox whose tools come from Nix. A background daemon creates and manages the sandboxes, and serves MCP over HTTP to clients that present a valid token.
 
-Status: draft. Steps 1 to 5 of the [implementation plan](#implementation-plan) are done. Behaviour marked *verified* was checked with a throwaway prototype; [Verification status](#verification-status) lists what was and wasn't.
+Status: draft. Steps 1 to 6 of the [implementation plan](#implementation-plan) are done. Behaviour marked *verified* was checked with a throwaway prototype; [Verification status](#verification-status) lists what was and wasn't.
 
 ## Goals
 
@@ -87,7 +87,7 @@ Elytra ships as one binary:
 
 ### HTTP transport
 
-The daemon serves MCP's Streamable HTTP transport at one endpoint, `http://127.0.0.1:<port>/mcp`, using `rmcp` behind an `axum` router.
+The daemon serves MCP's Streamable HTTP transport at one endpoint, `http://127.0.0.1:<port>/mcp`, using `rmcp` behind an `axum` router. Elytra accepts connections itself, with `hyper`, so that it can limit them.
 
 MCP revision `2026-07-28` removed protocol sessions and the `initialize` handshake. Servers that keep state are expected to return a handle that clients pass back as a tool argument. `shell_id` is that handle, so the design fits the current revision directly. Older revisions are served too, without sessions (`legacy_session_mode = false`), so both follow the same path.
 
@@ -95,17 +95,19 @@ Each request passes these checks in order. A failure stops processing:
 
 | Check | Failure |
 |---|---|
-| Connection count and header read timeout | Connection closed |
-| Bearer token is valid | 401 with `WWW-Authenticate: Bearer` |
+| Connection count and header read timeout | Connection waits, or is closed |
+| Bearer token is valid | 401 with `WWW-Authenticate: Bearer`, and the connection is closed |
 | `Host` is on the allowlist, which is loopback names by default | 403 |
 | `Origin`, if present, is on the allowlist, which is empty by default | 403 |
 | Body is within the size limit | 413 |
 
-Authentication is an `axum` layer in front of the MCP service, so unauthenticated requests never reach the SDK. `rmcp` implements the other header and body checks, but **it doesn't validate `Origin` unless told to**. The MCP specification requires that check, so Elytra must call `enforce_origin_validation()`.
+Authentication is an `axum` layer in front of the MCP service, so unauthenticated requests never reach the SDK and their bodies aren't read. This applies to every path, not just `/mcp`. `rmcp` implements the other header and body checks, but **it doesn't validate `Origin` unless told to**. The MCP specification requires that check, so Elytra calls `enforce_origin_validation()`. `rmcp` also lets an allowed origin without a port match any port, so Elytra adds the port that the scheme implies. The configuration refuses hosts and origins that aren't plain names, addresses and ports, rather than ignoring them.
+
+The limits are 256 connections, 10 seconds to send a request's headers, which also ends idle connections, and 20 seconds to send its body.
 
 No CORS headers are sent, so browser-based clients on other origins don't work.
 
-Long commands use a server-sent event stream with keep-alives, so idle HTTP connections aren't dropped. Streams can't be resumed: if one breaks, the command is cancelled, and a client that retries runs it again.
+Long commands use a server-sent event stream with keep-alives, so idle HTTP connections aren't dropped. For revision `2026-07-28`, `rmcp` starts the stream only with the first message, which for a command is its result. So if a request is still running 35 seconds after it arrived, Elytra starts the stream itself and sends a comment every 15 seconds. The delay leaves time for the body and for errors that need an HTTP status of their own. Streams can't be resumed: if one breaks, the command is cancelled, and a client that retries runs it again.
 
 The daemon refuses to bind to a non-loopback address. For remote access, put a TLS reverse proxy in front and add its public name to `allowed_hosts`, or use an SSH tunnel.
 
@@ -114,8 +116,10 @@ The daemon refuses to bind to a non-loopback address. For remote access, put a T
 Every request needs `Authorization: Bearer <token>`. There is no unauthenticated mode.
 
 - **One token per client.** `elytra token create <client>` generates 256 random bits and prints the token once. The `elytra_` prefix helps secret scanners recognise it.
-- **Only hashes are stored.** The token file holds each client's name, creation time and SHA-256 hash, with mode `0600`. A fast hash is fine because the tokens are random, not passwords. Hashes are compared in constant time.
-- **Revocation takes effect without a restart.** The daemon reloads the file when it changes. Revoking a client also cancels its commands and destroys its shells.
+- **Only hashes are stored.** The token file holds each client's name, creation time and SHA-256 hash, with mode `0600`. A fast hash is fine because the tokens are random, not passwords. Hashes are compared in constant time. The daemon refuses a file that other users can change, since that would let them add a token.
+- **Revocation takes effect without a restart.** The daemon checks whether the file has changed on every request and every second. Revoking a client also cancels its commands and destroys its shells. A client is its name together with its token, so a new token for the same name doesn't get the old shells, and a request that was authenticated just before the revocation can't create a shell after it.
+- **Errors lock everyone out.** If the file can't be read or parsed, every request is rejected until it can. Shells are kept, because nothing says that their clients were revoked.
+- **Changes are atomic.** The `token` commands lock the file's directory, write a new file and rename it into place.
 - **Tokens stay out of sight.** They are accepted only in the `Authorization` header, removed from the request before it reaches the MCP handler, and never logged. Sandboxes can't see them.
 
 If no tokens exist, the daemon starts, logs how to create one, and rejects every request.
@@ -149,7 +153,7 @@ Successful results include structured content and an equivalent text block.
 
 Returns `shell_id`, `workdir`, `packages`, `network`, `limits` and `idle_timeout`. Reporting these lets the LLM plan around them.
 
-The first use of a package set may take a while because packages are downloaded. The server sends progress notifications when the client asks for them.
+The first use of a package set may take a while because packages are downloaded. The server sends progress notifications when the client asks for them, every 5 seconds. `shell` does the same for long commands, which lets clients that reset their timeout on progress wait for them.
 
 ### `shell`
 
@@ -179,7 +183,7 @@ Takes a `shell_id` and deletes the sandbox and its files. Destroying a shell twi
 
 ### Errors
 
-Each tool error has a stable code and a message the LLM can act on: `shell_not_found`, `unknown_package`, `package_not_cached`, `environment_failed`, `limit_reached`, `unknown_mount`, `invalid_argument`, `sandbox_died`, `internal`. `limit_reached` says when the client's next shell is due to expire. Host paths and raw `runsc` logs go to the daemon's log, not into tool results. Authentication failures are HTTP errors, not tool errors.
+Each tool error has a stable code and a message the LLM can act on: `shell_not_found`, `unknown_package`, `package_unavailable` (refused by the operator or by nixpkgs), `package_not_cached`, `environment_failed`, `limit_reached`, `unknown_mount`, `invalid_argument`, `sandbox_died`, `internal`. The result's text is the code, a colon and the message. It has no structured content, because that would have to match the tool's output schema. Calling a tool that doesn't exist is a protocol error. `limit_reached` says when the client's next shell is due to expire. Host paths and raw `runsc` logs go to the daemon's log, not into tool results. Authentication failures are HTTP errors, not tool errors.
 
 ## Shell behaviour
 
@@ -660,9 +664,10 @@ Checked with a prototype using a recent nixpkgs `gvisor` package. Step reference
 | Private directory under `$TMPDIR` with a disk-backed overlay on tmpfs | Verified, by an integration test |
 | Bearer tokens checked in `axum` and the client identity reaching a tool handler | Verified |
 | Foreign `Host` and `Origin` rejected with `enforce_origin_validation()` | Verified |
-| One endpoint serving revisions `2025-11-25` and `2026-07-28` without sessions | Verified with hand-written requests; real clients untested (step 6) |
-| Closing the response stream cancels the tool call | Verified for both revisions |
-| Token reload, revocation and socket activation | Untested (steps 6 and 7) |
+| One endpoint serving revisions `2025-11-25` and `2026-07-28` without sessions | Verified, by integration tests with the `rmcp` client, and with Claude Code |
+| Closing the response stream cancels the tool call | Verified for both revisions, by integration tests |
+| Token reload and revocation | Verified, by integration tests |
+| Socket activation | Untested (step 7) |
 
 ## Open questions
 

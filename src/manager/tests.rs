@@ -489,7 +489,8 @@ async fn revoking_a_client_ends_only_its_shells() {
     let creator = client("alice");
     let revoke = async {
         sleep(5 * SECOND).await;
-        manager.revoke(&client("alice")).await;
+        manager.set_clients([client("bob")].into());
+        sleep(SECOND).await;
         assert_eq!((manager.backend().sandboxes(), manager.shells()), (1, 1));
     };
     let (running, created, ()) = tokio::join!(
@@ -499,6 +500,16 @@ async fn revoking_a_client_ends_only_its_shells() {
     );
     assert_closed(running, CloseReason::Revoked);
     assert_closed(created.map(|_| Ending::Exited(0)), CloseReason::Revoked);
+    manager.call("bob", &bob, "true").await.unwrap();
+
+    // A request that was let in just before the client was revoked.
+    let late = manager.create(&creator, &[]).await;
+    assert_closed(late.map(|_| Ending::Exited(0)), CloseReason::Revoked);
+
+    // A client with the same name but another token doesn't inherit anything.
+    let new = client("bob").with_credential([1; 32]);
+    manager.set_clients([client("bob"), new.clone()].into());
+    manager.destroy(&new, &bob).await.unwrap();
     manager.call("bob", &bob, "true").await.unwrap();
 }
 

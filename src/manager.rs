@@ -6,7 +6,7 @@
 //! sandbox dies.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -91,19 +91,32 @@ impl Backend for SandboxBackend {
     }
 }
 
-/// The name of an authenticated client.
+/// An authenticated client.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ClientId(String);
+pub struct ClientId {
+    name: String,
+    /// Tells clients apart that had the same name at different times.
+    credential: [u8; 32],
+}
 
 impl ClientId {
     pub fn new(name: impl Into<String>) -> Self {
-        Self(name.into())
+        Self {
+            name: name.into(),
+            credential: [0; 32],
+        }
+    }
+
+    /// Ties the client to what it proved its identity with. This must not be
+    /// secret.
+    pub fn with_credential(self, credential: [u8; 32]) -> Self {
+        Self { credential, ..self }
     }
 }
 
 impl fmt::Display for ClientId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.name)
     }
 }
 
@@ -252,6 +265,8 @@ impl Entry {
 #[derive(Default)]
 struct Registry {
     shells: HashMap<SandboxId, Entry>,
+    /// The clients that may have shells. `None` means everyone.
+    clients: Option<HashSet<ClientId>>,
     shutting_down: bool,
 }
 
@@ -402,16 +417,22 @@ impl<B: Backend> Manager<B> {
         })
     }
 
-    /// Destroys all of a client's shells, because its token was revoked.
-    pub async fn revoke(&self, client: &ClientId) {
-        self.close_all(CloseReason::Revoked, |shell| shell.client == *client)
-            .await;
+    /// Lets only these clients have shells, and destroys those of all others. It
+    /// doesn't wait until they are gone.
+    pub fn set_clients(&self, clients: HashSet<ClientId>) {
+        let mut registry = self.0.registry();
+        for entry in registry.shells.values() {
+            if !clients.contains(&entry.shell.client) {
+                self.close_locked(&entry.shell, CloseReason::Revoked);
+            }
+        }
+        registry.clients = Some(clients);
     }
 
     /// Destroys every shell and refuses to create more.
     pub async fn shut_down(&self) {
         self.0.registry().shutting_down = true;
-        self.close_all(CloseReason::ShuttingDown, |_| true).await;
+        self.close_all(CloseReason::ShuttingDown).await;
     }
 
     /// Ends the shells that have expired. This has to be called regularly. It
@@ -440,6 +461,11 @@ impl<B: Backend> Manager<B> {
         let mut registry = self.0.registry();
         if registry.shutting_down {
             return Err(ManagerError::Closed(CloseReason::ShuttingDown));
+        }
+        // The client may have been revoked since it was authenticated.
+        let clients = registry.clients.as_ref();
+        if clients.is_some_and(|clients| !clients.contains(client)) {
+            return Err(ManagerError::Closed(CloseReason::Revoked));
         }
 
         let own = || {
@@ -550,12 +576,11 @@ impl<B: Backend> Manager<B> {
             .ok_or(ManagerError::ShellNotFound)
     }
 
-    async fn close_all(&self, reason: CloseReason, matches: impl Fn(&Shell) -> bool) {
+    async fn close_all(&self, reason: CloseReason) {
         let shells: Vec<_> = {
             let registry = self.0.registry();
             let shells = registry.shells.values().map(|entry| &entry.shell);
             shells
-                .filter(|shell| matches(shell))
                 .inspect(|shell| self.close_locked(shell, reason))
                 .cloned()
                 .collect()
