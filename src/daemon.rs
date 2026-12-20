@@ -18,7 +18,7 @@ use tokio::{
 
 use crate::{
     auth::TokenFile,
-    config::{Config, Enforcement, NetworkMode, Packages},
+    config::{Config, Enforcement, NetworkMode, Packages, Platform},
     environment::{BuildLimits, EnvironmentBuilder},
     files::{check_private_directory, create_private_directory},
     http::{self, Server, ServerLimits},
@@ -189,6 +189,13 @@ fn check_supported(config: &Config) -> anyhow::Result<()> {
             "limits.enforcement is \"none\", so sandboxes can exhaust the host's memory, CPU \
              and process IDs; don't run untrusted code"
         ),
+    }
+    if config.sandbox.platform == Platform::Kvm {
+        fs::File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .context("sandbox.platform is \"kvm\", but /dev/kvm can't be used")?;
     }
     for (name, mount) in &config.mounts {
         let source = mount.source.display();

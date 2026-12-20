@@ -146,7 +146,7 @@ max_body = "1MiB"
 # tokens_file = "..."       default: $XDG_CONFIG_HOME/elytra/tokens.toml
 
 [sandbox]
-platform = "systrap"        # or "kvm", which needs access to /dev/kvm
+platform = "systrap"        # or "kvm", which needs access to /dev/kvm; see the design for a comparison
 max_sandboxes = 16
 max_sandboxes_per_client = 8
 idle_timeout = "4h"         # how long an unused shell is kept

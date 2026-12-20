@@ -2,7 +2,7 @@
 
 Elytra is an MCP server that gives an LLM a shell inside a gVisor sandbox whose tools come from Nix. A background daemon creates and manages the sandboxes, and serves MCP over HTTP to clients that present a valid token.
 
-Status: draft. Steps 1 to 8 of the [implementation plan](#implementation-plan) are done. Behaviour marked *verified* was checked with a throwaway prototype; [Verification status](#verification-status) lists what was and wasn't.
+Status: every step of the [implementation plan](#implementation-plan) is done, apart from OAuth, which no client needs yet. Behaviour marked *verified* was checked with a throwaway prototype; [Verification status](#verification-status) lists what was and wasn't.
 
 ## Goals
 
@@ -319,7 +319,22 @@ Every `runsc` invocation uses:
 
 `--overlay2` has no way to escape `,` or `:`, so the state directory's path can't contain them.
 
-Systrap needs no special hardware access. KVM is a configuration option.
+Systrap needs no special hardware access. KVM is a configuration option, `sandbox.platform = "kvm"`, which needs read and write access to `/dev/kvm`. The daemon refuses to start without it, and the NixOS module adds the service to the `kvm` group.
+
+#### Systrap and KVM compared
+
+`tests/platforms.rs` has a benchmark, run with `cargo test --release --test platforms -- --ignored --nocapture`. It times the median of five runs of each workload, in one sandbox per platform, from the daemon's side. On a development machine where Elytra itself ran in a virtual machine, so that KVM was nested:
+
+| Workload | systrap | KVM | KVM / systrap |
+|---|---|---|---|
+| Starting a sandbox | 47 ms | 193–218 ms | about 4 |
+| A command that does nothing | 16–18 ms | 29–44 ms | about 2 |
+| CPU: a loop in bash | 650–750 ms | 719–758 ms | about 1 |
+| System calls: 200,000 one-byte reads and writes | 765–800 ms | 395–442 ms | about 0.5 |
+| Processes: 300 programs started | 3.0 s | 8.5–11.9 s | about 3–4 |
+| Files: write and read 16 MiB, four times | 146–149 ms | 1.7 s | about 11 |
+
+KVM handles system calls in about half the time, but everything that changes address spaces or touches new memory, such as starting programs and filling the page cache, is several times slower. Nested virtualisation makes those costs much higher than on bare metal, so these numbers overstate KVM's disadvantage there. Systrap stays the default: it needs no device access, and shells mostly start programs. Operators with system-call-heavy workloads on bare metal should run the benchmark on their own hardware.
 
 ### Files in and out
 
@@ -672,8 +687,8 @@ These don't depend on each other:
 
 - Named host mounts. *Done.*
 - The egress proxy, with tests for rebinding, redirects and special-use addresses. *Done.*
-- KVM platform support, with a benchmark comparing it to systrap.
-- OAuth, if a client that needs it has to be supported.
+- KVM platform support, with a benchmark comparing it to systrap. *Done.*
+- OAuth, if a client that needs it has to be supported. *Not done:* the clients Elytra was tested with accept a bearer token in a header, and none that must be supported needs OAuth. [Authentication](#authentication) describes how it could be added.
 
 ## Verification status
 
@@ -681,7 +696,7 @@ Checked with a prototype using a recent nixpkgs `gvisor` package. Step reference
 
 | Claim | Status |
 |---|---|
-| Rootless `runsc` starts a sandbox from a Nix closure | Verified, on systrap and KVM |
+| Rootless `runsc` starts a sandbox from a Nix closure | Verified, on systrap and KVM, by integration tests |
 | Mounting each path separately fails at about 256 mounts | Verified |
 | Single-mount store view, with exec and delete from outside | Verified with 1,011 paths, and by an integration test with more than 300 |
 | Saved working directory, variables and exit codes | Verified, by integration tests |
@@ -689,7 +704,8 @@ Checked with a prototype using a recent nixpkgs `gvisor` package. Step reference
 | Disk-backed overlay enforces its size limit | Verified, by an integration test |
 | `config.json` limits are ignored when rootless | Verified for memory and tasks |
 | Downloads allowed but builds refused when realising output paths | Verified, by an integration test |
-| Allowlist proxy over a Unix socket with `--network=none` | Verified with a minimal proxy |
+| Allowlist proxy over a Unix socket with `--network=none` | Verified by an integration test with `curl`, which also reaches a host on the internet when `ELYTRA_TEST_INTERNET` is set |
+| Named mounts, with symbolic links and Unix sockets in them kept inside the sandbox | Verified by an integration test |
 | `rmcp` builds with the nixpkgs Rust toolchain | Verified |
 | Leftover sandboxes of a killed daemon are removed, including ones that were still starting | Verified, by integration tests |
 | Memory and task limits through a delegated cgroup | Verified by a NixOS VM test: exceeding either one ends only that sandbox, the error names the limit, and the daemon and other sandboxes carry on |

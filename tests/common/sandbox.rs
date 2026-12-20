@@ -37,6 +37,14 @@ impl Fixture {
     }
 
     pub async fn in_directory(state: TempDir, packages: &[&str]) -> Option<Self> {
+        Self::on_platform(state, packages, Platform::Systrap).await
+    }
+
+    pub async fn on_platform(
+        state: TempDir,
+        packages: &[&str],
+        platform: Platform,
+    ) -> Option<Self> {
         if !can_run_sandboxes() {
             return None;
         }
@@ -49,7 +57,7 @@ impl Fixture {
         .get(&names(packages))
         .await
         .unwrap();
-        let runtime = runtime(state.path(), ELYTRA);
+        let runtime = runtime_on(state.path(), ELYTRA, platform);
         Some(Self {
             runtime,
             environment,
@@ -126,10 +134,14 @@ impl Drop for Fixture {
 }
 
 pub fn runtime(state: &Path, launcher: &str) -> Runtime {
+    runtime_on(state, launcher, Platform::Systrap)
+}
+
+pub fn runtime_on(state: &Path, launcher: &str, platform: Platform) -> Runtime {
     Runtime::new(RuntimeOptions {
         state_dir: state.into(),
         launcher: launcher.into(),
-        platform: Platform::Systrap,
+        platform,
         disk: DISK,
         cgroups: None,
         proxy: None,
