@@ -1,8 +1,8 @@
-use std::{env, io, path::PathBuf, process::ExitCode};
+use std::{env, ffi::OsString, io, path::PathBuf, process::ExitCode};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use elytra::config::Config;
+use elytra::{config::Config, runtime::launch};
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 
 #[derive(Parser)]
@@ -27,7 +27,14 @@ enum Command {
     Doctor,
     /// Internal helper that starts a sandbox
     #[command(name = "__launch", hide = true)]
-    Launch,
+    Launch {
+        /// Directory with a mount point for each store path
+        #[arg(long, value_name = "DIRECTORY")]
+        view: PathBuf,
+        /// Command to run once the store paths are mounted
+        #[arg(last = true, required = true)]
+        command: Vec<OsString>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -63,8 +70,9 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
-    if let Command::Launch = cli.command {
-        bail!("`elytra __launch` isn't implemented yet");
+    // This must stay ahead of anything that could start a thread.
+    if let Command::Launch { view, command } = &cli.command {
+        match launch::launch(view, command)? {}
     }
 
     let _config = load_config(cli.config)?;
@@ -74,7 +82,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Token(TokenCommand::List) => "token list",
         Command::Token(TokenCommand::Revoke { .. }) => "token revoke",
         Command::Doctor => "doctor",
-        Command::Launch => "__launch",
+        Command::Launch { .. } => unreachable!("handled above"),
     };
     bail!("`elytra {name}` isn't implemented yet");
 }

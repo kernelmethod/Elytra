@@ -29,7 +29,7 @@
               pkgs.rust-analyzer
               pkgs.rustfmt
             ];
-            inherit (self.packages.${system}.default) ELYTRA_NIXPKGS ELYTRA_NIX_BIN;
+            inherit (self.packages.${system}.default) ELYTRA_NIXPKGS ELYTRA_NIX_BIN ELYTRA_RUNSC;
           };
         }
       );

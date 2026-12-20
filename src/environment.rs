@@ -12,7 +12,7 @@ use std::{
     env::consts::ARCH,
     ffi::OsString,
     fmt, fs, io,
-    os::unix::fs::{DirBuilderExt, symlink},
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::{Output, Stdio},
     str::FromStr,
@@ -27,7 +27,10 @@ use tokio::{
     sync::{Semaphore, watch},
 };
 
-use crate::config::{PackagePolicy, Packages};
+use crate::{
+    config::{PackagePolicy, Packages},
+    files::{create_private_directory, remove_directory},
+};
 
 /// The nixpkgs that packages come from, pinned by `flake.lock`.
 const NIXPKGS: &str = env!("ELYTRA_NIXPKGS");
@@ -342,10 +345,7 @@ impl Inner {
             .map_err(|_| EnvironmentError::Interrupted)?;
         // What's there now, if anything, was left by an interrupted build.
         remove_directory(&directory)?;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory)?;
+        create_private_directory(&directory)?;
 
         tracing::info!(
             id,
@@ -663,14 +663,6 @@ fn create_mount_points(closure: &[PathBuf], view: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Deletes a directory if it exists, without following symlinks.
-fn remove_directory(path: &Path) -> io::Result<()> {
-    match fs::remove_dir_all(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
 }
 
 #[cfg(test)]

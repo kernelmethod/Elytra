@@ -2,7 +2,7 @@
 
 Elytra is an MCP server that gives an LLM a shell inside a gVisor sandbox whose tools come from Nix. A background daemon creates and manages the sandboxes, and serves MCP over HTTP to clients that present a valid token.
 
-Status: draft. Steps 1 and 2 of the [implementation plan](#implementation-plan) are done. Behaviour marked *verified* was checked with a throwaway prototype; [Verification status](#verification-status) lists what was and wasn't.
+Status: draft. Steps 1 to 3 of the [implementation plan](#implementation-plan) are done. Behaviour marked *verified* was checked with a throwaway prototype; [Verification status](#verification-status) lists what was and wasn't.
 
 ## Goals
 
@@ -217,6 +217,7 @@ Calls to one shell run one at a time, in order, because they share state. The ti
 - **Use pipes, never regular files, for stdout and stderr.** When the prototype pointed `runsc exec` at a regular file that the host was also writing to, output was overwritten.
 - Read both streams at the same time and keep reading after the cap is reached, so the command doesn't block.
 - Keep the first and last 32 KiB of each stream and report how much was dropped.
+- `runsc exec` exits with 128 when it can't run the command, such as when the sandbox is dead. A command can exit with 128 too, so the code alone doesn't tell them apart.
 - **Don't wait for end-of-file.** A background child keeps the pipe open after the command finishes. When the `runsc exec` client exits, drain for a short grace period and then close.
 
 Background processes should redirect their output to a file, such as `server > log 2>&1 &`. The tool description says so.
@@ -251,6 +252,7 @@ Sandboxes live in a temporary directory, created with mode `0700` and checked fo
 └── sandboxes/<shell-id>/
     ├── meta.json
     ├── bundle/             config.json and rootfs/
+    ├── runsc.log           errors from starting the sandbox
     ├── overlay/            backing storage for sandbox writes
     └── sock/               egress proxy socket, if enabled
 ```
@@ -264,9 +266,12 @@ The sandbox sees only its environment's closure. Adding one OCI mount per store 
 Instead, `__launch` puts the whole closure behind one mount:
 
 1. Join the sandbox's cgroup.
-2. Create a private user and mount namespace.
+2. Create a private user and mount namespace, in which the daemon's user is root. `runsc` fails to start if the user keeps its own ID there.
 3. Bind-mount each closure path onto its mount point in `view/`, then remount it read-only, `nosuid` and `nodev`.
-4. Exec `runsc run --detach` with a bundle that mounts `view/` at `/nix/store`, read-only and recursive.
+4. Point standard input, output and error at `/dev/null`. The sandbox's first process inherits them, so if one led to a log file, code in the sandbox could fill the host's disk through it. Errors from `runsc` go to `runsc.log` instead.
+5. Exec `runsc run --detach` with a bundle that mounts `view/` at `/nix/store`, read-only and recursive.
+
+`runsc run` returns before the sandbox's first process has set up its signal handling. The daemon therefore waits for that process to create `/run/elytra/ready` before it uses the sandbox.
 
 The prototype started a sandbox with 1,011 store paths this way in about 110 ms. The bind mounts exist only in the private namespace, so they disappear with the sandbox. `runsc exec` and `runsc delete` work from outside that namespace.
 
@@ -280,18 +285,25 @@ Elytra generates `config.json` from Rust types instead of editing the output of 
 | `process.terminal` | `false` | No PTY support |
 | `process.capabilities` | Empty | Nothing needs them |
 | `process.noNewPrivileges` | `true` | Defence in depth |
-| `process.args` | A small init loop | PID 1 must reap orphans. `sleep infinity` leaves zombies |
+| `process.args` | A small init loop that ignores signals | PID 1 must reap orphans. `sleep infinity` leaves zombies. gVisor doesn't shield PID 1 from signals sent inside the sandbox, so `pkill bash` would otherwise end it. `SIGKILL` still does |
 | `process.env` | Fixed list | The daemon's environment must never leak in |
 | `linux.namespaces` | Includes a new network namespace | Prevents accidental use of the host's network |
 
-The root filesystem holds only `/bin/sh` and `/usr/bin/env` symlinks, minimal `/etc` files, and empty mount points.
+The root filesystem holds only `/bin/sh` and `/usr/bin/env` symlinks, minimal `/etc` files, and empty directories. The exception is a placeholder file in `/tmp`: **gVisor mounts an in-memory filesystem on an empty `/tmp`**, and writes there would escape the disk limit.
 
 Every `runsc` invocation uses:
 
 ```
---rootless --network=none --platform=systrap
---overlay2=root:dir=<sandbox>/overlay,size=<disk limit>
+--root=<state-dir>/runsc --rootless --ignore-cgroups --network=none --platform=systrap
 ```
+
+`--ignore-cgroups` is there because Elytra [manages cgroups itself](#resource-limits). `runsc run` also gets:
+
+```
+--overlay2=root:dir=<sandbox>/overlay,size=<disk limit> --log=<sandbox>/runsc.log
+```
+
+`--overlay2` has no way to escape `,` or `:`, so the state directory's path can't contain them.
 
 Systrap needs no special hardware access. KVM is a configuration option.
 
@@ -316,6 +328,8 @@ Operators can define named mounts in the configuration, each read-only unless ma
 | Sandboxes | 16 in total, 8 per client | Daemon |
 | Idle time | 4 hours | Daemon |
 | Shell lifetime | 24 hours | Daemon |
+
+The disk limit covers everything except `/dev`, which is always in memory. gVisor ignores a size set for it, so only the memory limit stops a sandbox from filling `/dev/shm`.
 
 The memory and disk limits are ceilings, not reservations. With every sandbox at its limit, the defaults allow 32 GiB of memory and 64 GiB of disk, so operators should size `max_sandboxes` for the host.
 
@@ -614,10 +628,10 @@ Checked with a prototype using a recent nixpkgs `gvisor` package. Step reference
 |---|---|
 | Rootless `runsc` starts a sandbox from a Nix closure | Verified, on systrap and KVM |
 | Mounting each path separately fails at about 256 mounts | Verified |
-| Single-mount store view, with exec and delete from outside | Verified with 1,011 paths |
+| Single-mount store view, with exec and delete from outside | Verified with 1,011 paths, and by an integration test with more than 300 |
 | Saved working directory, variables and exit codes | Verified |
 | Killing the client leaves the command running; the kill sequence stops it | Verified with `SIGKILL`; the `SIGTERM` stage is untested (step 4) |
-| Disk-backed overlay enforces its size limit | Verified |
+| Disk-backed overlay enforces its size limit | Verified, by an integration test |
 | `config.json` limits are ignored when rootless | Verified for memory and tasks |
 | Downloads allowed but builds refused when realising output paths | Verified, by an integration test |
 | Allowlist proxy over a Unix socket with `--network=none` | Verified with a minimal proxy |
@@ -625,7 +639,7 @@ Checked with a prototype using a recent nixpkgs `gvisor` package. Step reference
 | Memory and task limits through a delegated cgroup | Verified in a NixOS VM; exceeding either one kills the sandbox |
 | `cgroup.kill` stops a running sandbox, and `runsc delete` then succeeds | Verified |
 | CPU limits | Untested (step 7) |
-| Private directory under `$TMPDIR` with a disk-backed overlay on tmpfs | Untested (step 3) |
+| Private directory under `$TMPDIR` with a disk-backed overlay on tmpfs | Verified, by an integration test |
 | Bearer tokens checked in `axum` and the client identity reaching a tool handler | Verified |
 | Foreign `Host` and `Origin` rejected with `enforce_origin_validation()` | Verified |
 | One endpoint serving revisions `2025-11-25` and `2026-07-28` without sessions | Verified with hand-written requests; real clients untested (step 6) |

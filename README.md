@@ -13,4 +13,4 @@ nix flake check    # formatting, Clippy and unit tests, as in CI
 nix build
 ```
 
-Integration tests need a working Nix store and binary cache, and skip themselves without one. Set `ELYTRA_REQUIRE_INTEGRATION=1` to make that a failure.
+Integration tests need a working Nix store, a binary cache and unprivileged user namespaces, and skip themselves if something is missing. Set `ELYTRA_REQUIRE_INTEGRATION=1` to make that a failure.

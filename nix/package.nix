@@ -1,6 +1,7 @@
 {
   lib,
   rustPlatform,
+  gvisor,
   nix,
   nixpkgs,
 }:
@@ -23,10 +24,11 @@ rustPlatform.buildRustPackage {
   };
   cargoLock.lockFile = ../Cargo.lock;
 
-  # Compiled into the binary, so that the same Elytra always uses the same Nix
-  # and the same packages.
+  # Compiled into the binary, so that the same Elytra always uses the same Nix,
+  # packages and gVisor.
   ELYTRA_NIXPKGS = "${nixpkgs}";
   ELYTRA_NIX_BIN = "${nix}/bin";
+  ELYTRA_RUNSC = "${gvisor}/bin/runsc";
 
   meta = {
     inherit (cargo) description;

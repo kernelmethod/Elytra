@@ -3,10 +3,12 @@
 //! Each test uses its own set of packages, because the resulting store paths
 //! would otherwise be kept alive by the other tests' garbage collector roots.
 
+mod common;
+
 use std::{
-    env, fs,
+    fs,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::Command,
     sync::Arc,
     time::Duration,
 };
@@ -14,31 +16,16 @@ use std::{
 use elytra::{
     config::Packages,
     environment::{
-        BASE_PACKAGES, BuildLimits, EnvironmentBuilder, EnvironmentError, PackageName,
-        UnavailableReason,
+        BASE_PACKAGES, BuildLimits, EnvironmentBuilder, EnvironmentError, UnavailableReason,
     },
 };
 use tempfile::TempDir;
 
-/// Runs one of the Nix commands that Elytra itself uses.
-fn nix_store(args: &[&str]) -> Output {
-    Command::new(Path::new(env!("ELYTRA_NIX_BIN")).join("nix-store"))
-        .args(args)
-        .output()
-        .unwrap()
-}
+use common::{has_nix_store, names, nix_store};
 
 /// Returns a builder with its directory, or `None` if the test can't run here.
 fn builder() -> Option<(EnvironmentBuilder, TempDir)> {
-    if !nix_store(&["--check-validity", env!("ELYTRA_NIXPKGS")])
-        .status
-        .success()
-    {
-        assert!(
-            env::var_os("ELYTRA_REQUIRE_INTEGRATION").is_none(),
-            "ELYTRA_REQUIRE_INTEGRATION is set, but there is no usable Nix store"
-        );
-        eprintln!("skipped: no usable Nix store");
+    if !has_nix_store() {
         return None;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -47,10 +34,6 @@ fn builder() -> Option<(EnvironmentBuilder, TempDir)> {
 
 fn builder_in(dir: &Path, limits: BuildLimits) -> EnvironmentBuilder {
     EnvironmentBuilder::new(&dir.join("envs"), Packages::default(), limits).unwrap()
-}
-
-fn names(names: &[&str]) -> Vec<PackageName> {
-    names.iter().map(|name| name.parse().unwrap()).collect()
 }
 
 fn entries(dir: &Path) -> Vec<PathBuf> {

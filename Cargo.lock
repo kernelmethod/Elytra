@@ -181,7 +181,9 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "getrandom",
  "humantime",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

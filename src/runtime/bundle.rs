@@ -1,0 +1,284 @@
+//! The OCI bundle: what a sandbox's file system and first process look like.
+
+use std::{
+    fs, io,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::{Path, PathBuf},
+};
+
+use serde::Serialize;
+
+use crate::{environment::Environment, files::create_private_directory};
+
+/// The initial working directory.
+const WORKDIR: &str = "/workspace";
+
+const HOME: &str = "/root";
+
+/// Process 1 keeps the sandbox running and reaps orphans, which `sleep` alone
+/// wouldn't do.
+///
+/// gVisor doesn't protect process 1 from signals sent inside the sandbox, so
+/// without the `trap`, `pkill bash` would end the sandbox. `SIGKILL` still does.
+/// The file tells `AWAIT_INIT` that the `trap` is in place.
+const INIT: &str = "trap '' HUP INT QUIT TERM USR1 USR2 ALRM PIPE
+: > /run/elytra/ready
+while :; do sleep infinity & wait; done";
+
+/// A script that waits until process 1 is ready, because runsc doesn't.
+pub(super) const AWAIT_INIT: &str = "until [ -e /run/elytra/ready ]; do sleep 0.01; done";
+
+/// The part of the OCI runtime specification that Elytra uses.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Spec {
+    oci_version: &'static str,
+    process: Process,
+    root: Root,
+    hostname: &'static str,
+    mounts: Vec<Mount>,
+    linux: Linux,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Process {
+    terminal: bool,
+    user: User,
+    args: Vec<String>,
+    env: Vec<String>,
+    cwd: &'static str,
+    capabilities: Capabilities,
+    no_new_privileges: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct User {
+    uid: u32,
+    gid: u32,
+}
+
+/// Every set is empty.
+#[derive(Debug, Default, Serialize)]
+struct Capabilities {
+    bounding: [&'static str; 0],
+    effective: [&'static str; 0],
+    inheritable: [&'static str; 0],
+    permitted: [&'static str; 0],
+    ambient: [&'static str; 0],
+}
+
+#[derive(Debug, Serialize)]
+struct Root {
+    path: &'static str,
+    readonly: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct Mount {
+    destination: &'static str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    source: PathBuf,
+    options: &'static [&'static str],
+}
+
+#[derive(Debug, Serialize)]
+struct Linux {
+    namespaces: Vec<Namespace>,
+}
+
+#[derive(Debug, Serialize)]
+struct Namespace {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+impl Spec {
+    fn new(environment: &Environment) -> Self {
+        let path = environment.path.display();
+        Self {
+            oci_version: "1.2.1",
+            process: Process {
+                terminal: false,
+                // This is the daemon's user on the host.
+                user: User { uid: 0, gid: 0 },
+                args: vec![format!("{path}/bin/bash"), "-c".into(), INIT.into()],
+                // The complete environment. Nothing comes from the daemon's.
+                env: vec![
+                    format!("PATH={path}/bin"),
+                    format!("HOME={HOME}"),
+                    "USER=root".into(),
+                    "LANG=C.UTF-8".into(),
+                    format!("SSL_CERT_FILE={path}/etc/ssl/certs/ca-bundle.crt"),
+                ],
+                cwd: WORKDIR,
+                capabilities: Capabilities::default(),
+                no_new_privileges: true,
+            },
+            root: Root {
+                path: "rootfs",
+                // Writes go to the overlay, not to `rootfs`.
+                readonly: false,
+            },
+            hostname: "elytra",
+            mounts: vec![
+                Mount {
+                    destination: "/proc",
+                    kind: "proc",
+                    source: "proc".into(),
+                    options: &["nosuid", "nodev", "noexec"],
+                },
+                Mount {
+                    destination: "/dev",
+                    kind: "tmpfs",
+                    source: "tmpfs".into(),
+                    options: &["nosuid"],
+                },
+                Mount {
+                    destination: "/nix/store",
+                    kind: "bind",
+                    source: environment.view.clone(),
+                    options: &["rbind", "ro", "nosuid", "nodev"],
+                },
+            ],
+            linux: Linux {
+                // The network namespace prevents any use of the host's network.
+                namespaces: ["pid", "network", "ipc", "uts", "mount"]
+                    .map(|kind| Namespace { kind })
+                    .into(),
+            },
+        }
+    }
+}
+
+/// Writes a bundle to `directory`, which must not exist yet.
+pub(super) fn create(directory: &Path, environment: &Environment) -> io::Result<()> {
+    create_private_directory(directory)?;
+    let spec = serde_json::to_vec_pretty(&Spec::new(environment))?;
+    fs::write(directory.join("config.json"), spec)?;
+    create_root(&directory.join("rootfs"), environment)
+}
+
+fn create_root(root: &Path, environment: &Environment) -> io::Result<()> {
+    for directory in [
+        "bin",
+        "dev",
+        "etc",
+        "nix/store",
+        "proc",
+        "root",
+        "run/elytra",
+        "sys",
+        "tmp",
+        "usr/bin",
+        "var/tmp",
+        "workspace",
+    ] {
+        fs::create_dir_all(root.join(directory))?;
+    }
+    for directory in ["tmp", "var/tmp"] {
+        fs::set_permissions(root.join(directory), fs::Permissions::from_mode(0o1777))?;
+    }
+    // gVisor mounts a file system in memory on `/tmp` if it is empty, where
+    // writes would escape the disk limit.
+    fs::write(root.join("tmp/.elytra"), "")?;
+
+    symlink(environment.path.join("bin/sh"), root.join("bin/sh"))?;
+    symlink(environment.path.join("bin/env"), root.join("usr/bin/env"))?;
+    for (file, contents) in [
+        ("passwd", format!("root:x:0:0:root:{HOME}:/bin/sh\n")),
+        ("group", "root:x:0:\n".into()),
+        ("hosts", "127.0.0.1 localhost\n::1 localhost\n".into()),
+    ] {
+        fs::write(root.join("etc").join(file), contents)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn environment() -> Environment {
+        Environment {
+            id: "id".into(),
+            path: "/nix/store/x-elytra-env".into(),
+            closure: vec!["/nix/store/x-elytra-env".into()],
+            view: "/state/envs/id/view".into(),
+        }
+    }
+
+    #[test]
+    fn config_has_the_settings_that_matter() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        create(&bundle, &environment()).unwrap();
+        let config = fs::read(bundle.join("config.json")).unwrap();
+        let config: Value = serde_json::from_slice(&config).unwrap();
+
+        assert_eq!(config["root"], json!({"path": "rootfs", "readonly": false}));
+        let process = &config["process"];
+        assert_eq!(process["terminal"], false);
+        assert_eq!(process["noNewPrivileges"], true);
+        assert_eq!(process["cwd"], "/workspace");
+        assert_eq!(process["args"][0], "/nix/store/x-elytra-env/bin/bash");
+        for set in [
+            "bounding",
+            "effective",
+            "inheritable",
+            "permitted",
+            "ambient",
+        ] {
+            assert_eq!(process["capabilities"][set], json!([]), "{set}");
+        }
+        let namespaces = config["linux"]["namespaces"].as_array().unwrap();
+        assert!(namespaces.contains(&json!({"type": "network"})));
+
+        // The store view is the only thing that comes from the host.
+        let binds: Vec<_> = config["mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|mount| !["proc", "tmpfs"].contains(&mount["type"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            binds,
+            [&json!({
+                "destination": "/nix/store",
+                "type": "bind",
+                "source": "/state/envs/id/view",
+                "options": ["rbind", "ro", "nosuid", "nodev"],
+            })]
+        );
+    }
+
+    #[test]
+    fn environment_variables_are_a_fixed_list() {
+        let names: Vec<_> = Spec::new(&environment())
+            .process
+            .env
+            .iter()
+            .map(|variable| variable.split_once('=').unwrap().0.to_owned())
+            .collect();
+        assert_eq!(names, ["PATH", "HOME", "USER", "LANG", "SSL_CERT_FILE"]);
+    }
+
+    #[test]
+    fn root_is_minimal() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("rootfs");
+        create_root(&root, &environment()).unwrap();
+
+        assert_eq!(
+            fs::read_link(root.join("bin/sh")).unwrap(),
+            Path::new("/nix/store/x-elytra-env/bin/sh")
+        );
+        let mode = fs::metadata(root.join("tmp")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o1777);
+        assert_ne!(fs::read_dir(root.join("tmp")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(root.join("nix/store")).unwrap().count(), 0);
+    }
+}

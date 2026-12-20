@@ -19,7 +19,8 @@ jobs:
       - run: nix flake check --print-build-logs
       - run: nix build --print-build-logs
 
-  # These tests need a real Nix store, which the build sandbox doesn't have.
+  # These tests need a real Nix store and user namespaces, which the build sandbox
+  # doesn't have.
   integration:
     runs-on: ubuntu-latest
     env:
@@ -29,4 +30,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      # Ubuntu doesn't let unprivileged programs mount in a user namespace.
+      - run: sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
       - run: nix develop --command cargo test --locked

@@ -1,0 +1,262 @@
+//! Starts sandboxes, runs commands in them and removes them again.
+
+mod bundle;
+pub mod launch;
+mod runsc;
+
+use std::{
+    fmt, io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+
+use tokio::{process::Command, sync::oneshot};
+
+use crate::{
+    config::{ByteSize, Platform},
+    environment::Environment,
+    files::{create_private_directory, remove_directory},
+};
+
+use runsc::Runsc;
+pub use runsc::{Container, ContainerStatus};
+
+/// How long a sandbox may take to start. It normally takes well under a second.
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Names a sandbox and its directory. IDs can't be guessed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SandboxId(String);
+
+impl SandboxId {
+    pub fn random() -> Self {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).expect("the kernel always provides random bytes");
+        Self(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SandboxId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeOptions {
+    /// Where sandboxes are kept. Must be absolute.
+    pub state_dir: PathBuf,
+    /// The `elytra` binary, which is run again as `elytra __launch`.
+    pub launcher: PathBuf,
+    pub platform: Platform,
+    /// How much each sandbox can write to its file system.
+    pub disk: ByteSize,
+}
+
+/// Why an operation on a sandbox failed.
+///
+/// As with environments, details that could reveal host paths are logged
+/// instead of being part of the message.
+#[derive(Debug, thiserror::Error)]
+pub enum RuntimeError {
+    #[error("couldn't {0}")]
+    Failed(&'static str),
+    #[error(
+        "starting the sandbox took longer than {}",
+        humantime::format_duration(START_TIMEOUT)
+    )]
+    TimedOut,
+    #[error("couldn't prepare the sandbox's files")]
+    Io(#[from] io::Error),
+    #[error("starting the sandbox was interrupted")]
+    Interrupted,
+}
+
+/// Manages sandboxes in a state directory. Clones share their state.
+#[derive(Clone)]
+pub struct Runtime(Arc<Inner>);
+
+struct Inner {
+    sandboxes: PathBuf,
+    launcher: PathBuf,
+    disk: ByteSize,
+    runsc: Runsc,
+}
+
+impl Runtime {
+    pub fn new(options: RuntimeOptions) -> io::Result<Self> {
+        let state_dir = &options.state_dir;
+        // runsc separates the parts of its `--overlay2` option with these and
+        // has no way to escape them.
+        if !state_dir.is_absolute()
+            || state_dir
+                .as_os_str()
+                .as_encoded_bytes()
+                .iter()
+                .any(|byte| matches!(byte, b',' | b':'))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the state directory must be an absolute path without `,` or `:`",
+            ));
+        }
+
+        let sandboxes = state_dir.join("sandboxes");
+        let runsc_root = state_dir.join("runsc");
+        create_private_directory(&sandboxes)?;
+        create_private_directory(&runsc_root)?;
+        Ok(Self(Arc::new(Inner {
+            sandboxes,
+            launcher: options.launcher,
+            disk: options.disk,
+            runsc: Runsc::new(runsc_root, options.platform),
+        })))
+    }
+
+    /// Starts a sandbox that has the environment's tools.
+    ///
+    /// Nothing is left behind if this fails or if its future is dropped.
+    pub async fn start(
+        &self,
+        id: &SandboxId,
+        environment: &Environment,
+    ) -> Result<(), RuntimeError> {
+        let (sender, receiver) = oneshot::channel();
+        let runtime = self.clone();
+        let id = id.clone();
+        let environment = environment.clone();
+        // Interrupting runsc halfway could leave processes that it has no
+        // record of, so this always runs to completion.
+        tokio::spawn(async move {
+            let clean_up = async || {
+                if let Err(error) = runtime.destroy(&id).await {
+                    tracing::error!(%id, %error, "couldn't clean up after an unfinished start");
+                }
+            };
+            let result = tokio::time::timeout(START_TIMEOUT, runtime.0.start(&id, &environment))
+                .await
+                .unwrap_or(Err(RuntimeError::TimedOut));
+            if let Err(error) = &result {
+                tracing::error!(%id, %error, "the sandbox didn't start");
+            }
+            if result.is_err() {
+                clean_up().await;
+            }
+            // Nobody is waiting for the sandbox any more.
+            if let Err(Ok(())) = sender.send(result) {
+                clean_up().await;
+            }
+        });
+        receiver.await.unwrap_or(Err(RuntimeError::Interrupted))
+    }
+
+    /// Prepares a command that runs `args` in a sandbox, in the initial working
+    /// directory and with the initial environment variables. The program is
+    /// looked up in the sandbox's `PATH`.
+    ///
+    /// Killing the resulting process doesn't stop the command in the sandbox.
+    pub fn exec(&self, id: &SandboxId, args: &[&str]) -> Command {
+        self.0.runsc.exec(id, args)
+    }
+
+    /// Lists every sandbox that runsc knows about, including ones that stopped.
+    pub async fn list(&self) -> Result<Vec<Container>, RuntimeError> {
+        self.0.runsc.list().await
+    }
+
+    /// Stops a sandbox and deletes its files.
+    ///
+    /// This works in any state, including when the sandbox is already gone. If
+    /// it fails, it can be tried again.
+    pub async fn destroy(&self, id: &SandboxId) -> Result<(), RuntimeError> {
+        self.0.runsc.delete(id).await?;
+        remove_directory(&self.0.directory(id))?;
+        Ok(())
+    }
+}
+
+impl Inner {
+    fn directory(&self, id: &SandboxId) -> PathBuf {
+        self.sandboxes.join(id.as_str())
+    }
+
+    async fn start(&self, id: &SandboxId, environment: &Environment) -> Result<(), RuntimeError> {
+        const ACTION: &str = "start the sandbox";
+
+        let directory = self.directory(id);
+        let bundle = directory.join("bundle");
+        let overlay = directory.join("overlay");
+        let log = directory.join("runsc.log");
+        create_private_directory(&overlay)?;
+        bundle::create(&bundle, environment)?;
+
+        let mut command = Command::new(&self.launcher);
+        command
+            .arg("__launch")
+            .arg("--view")
+            .arg(&environment.view)
+            .arg("--")
+            .args(self.runsc.run(id, &bundle, &overlay, self.disk, &log))
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            // `__launch` closes this before it starts runsc. Otherwise the
+            // sandbox would hold it open.
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let output = command.output().await.map_err(|error| {
+            tracing::error!(%id, %error, "couldn't run the launcher");
+            RuntimeError::Failed(ACTION)
+        })?;
+        if !output.status.success() {
+            tracing::error!(
+                %id,
+                status = %output.status,
+                launcher = String::from_utf8_lossy(&output.stderr).trim_end(),
+                runsc = read_log(&log).trim_end(),
+                "couldn't {ACTION}"
+            );
+            return Err(RuntimeError::Failed(ACTION));
+        }
+        self.runsc.await_init(id).await
+    }
+}
+
+/// Returns runsc's log, or nothing if it never got as far as writing one.
+fn read_log(path: &Path) -> String {
+    std::fs::read(path)
+        .map(|log| String::from_utf8_lossy(&log).into_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_random_and_safe_in_paths() {
+        let id = SandboxId::random();
+        assert_eq!(id.as_str().len(), 32);
+        assert!(id.as_str().bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(id, SandboxId::random());
+    }
+
+    #[test]
+    fn rejects_state_directories_that_runsc_would_misread() {
+        for state_dir in ["relative", "/a,b", "/a:b"] {
+            let result = Runtime::new(RuntimeOptions {
+                state_dir: state_dir.into(),
+                launcher: "/unused".into(),
+                platform: Platform::Systrap,
+                disk: ByteSize::mib(1),
+            });
+            assert!(result.is_err(), "{state_dir}");
+        }
+    }
+}
