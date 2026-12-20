@@ -2,7 +2,7 @@
 
 Elytra is an MCP server that gives an LLM a shell inside a gVisor sandbox whose tools come from Nix. A background daemon creates and manages the sandboxes, and serves MCP over HTTP to clients that present a valid token.
 
-Status: draft. Steps 1 to 7 of the [implementation plan](#implementation-plan) are done. Behaviour marked *verified* was checked with a throwaway prototype; [Verification status](#verification-status) lists what was and wasn't.
+Status: draft. Steps 1 to 8 of the [implementation plan](#implementation-plan) are done. Behaviour marked *verified* was checked with a throwaway prototype; [Verification status](#verification-status) lists what was and wasn't.
 
 ## Goals
 
@@ -54,6 +54,8 @@ Residual risks:
 - A token gives full use of the tools. MCP clients often keep tokens in plain-text configuration, and anything that can read that file can use the server as that client.
 - Loopback traffic isn't encrypted. If the daemon isn't running, another local user could listen on its port and collect tokens from clients that connect. On shared machines, use systemd socket activation so the port is always held.
 - Conversations that use the same token aren't isolated from each other, apart from their shell IDs being secret.
+- Code in a sandbox can change that sandbox's saved state. This only affects that sandbox, and the host never interprets the state.
+- Memory and task limits include gVisor's own use, so the task limit only approximates the number of processes in a sandbox.
 
 ## Architecture
 
@@ -549,20 +551,43 @@ NixOS VM tests provide a root-owned, delegated cgroup setup without needing root
 
 Integration tests skip with a clear message when a prerequisite is missing, unless `ELYTRA_REQUIRE_INTEGRATION` is set, as it is in CI.
 
-Security tests must each show that an attack fails:
+Security tests must each show that an attack fails. Tests are named by file and function; `service` is the NixOS VM test.
 
-- Read a host file outside the closure, and list store paths outside it.
-- Write to `/nix/store`, and confirm the host is unchanged.
-- Connect to a listener on the host's loopback, a private address and the internet.
-- Exceed the memory, task and disk limits while another sandbox keeps working, and check that the error names the limit.
-- Leave a child running in a new session after a timeout.
-- Call the server with no token, a wrong token, a revoked token, and a token in the URL.
-- Call it with a foreign `Host` and a foreign `Origin`, each with a valid token.
-- Use another client's `shell_id`, and check that the error matches an unknown ID.
-- Find a token in the logs, at any log level.
-- Reach the daemon's own port from inside a sandbox, in both network modes.
-- Pass Nix syntax, path traversal and leading dashes as package names.
-- Find daemon environment variables inside a sandbox.
+| Attack | Tests |
+|---|---|
+| Read a host file outside the closure, and list store paths outside it | `runtime::the_host_is_out_of_reach`, `runtime::runs_with_a_large_closure` |
+| Write to `/nix/store`, and confirm the host is unchanged | `runtime::the_store_is_read_only` |
+| Connect to a listener on the host's loopback, a private address and the internet | `runtime::the_host_is_out_of_reach` |
+| Exceed the memory and task limits while another sandbox keeps working, and check that the error names the limit | `service` |
+| Exceed the disk limit while another sandbox keeps working | `runtime::disk_use_is_limited`, `runtime::disk_use_is_limited_on_tmpfs`. The command gets "No space left on device", and the sandbox carries on |
+| Use more CPU than the limit | `service` |
+| Leave a child running in a new session after a timeout | `shell::timeouts_kill_everything_the_command_started` |
+| Call the server with no token, a wrong token, a revoked token, and a token in the URL | `http::requests_need_a_valid_token`, `http::revoking_a_token_ends_access_and_shells`, the property test `auth::only_the_token_itself_is_accepted`, and `service`, as another local user |
+| Call it with a foreign `Host` and a foreign `Origin`, each with a valid token | `http::foreign_hosts_and_origins_are_refused`, which also checks for CORS headers |
+| Use another client's `shell_id`, and check that the error matches an unknown ID | `http::shells_belong_to_their_client` |
+| Find a token in the logs, at any log level | `http::tokens_are_never_logged`, `mcp::a_client_can_come_back_to_its_shell` |
+| Reach the daemon's own port from inside a sandbox | `mcp::sandboxes_reach_neither_the_daemon_nor_its_environment`, with no network. The proxy mode doesn't exist yet |
+| Pass Nix syntax, path traversal and leading dashes as package names | `environment::rejects_anything_else`, the property test `environment::anything_accepted_is_a_plain_attribute_path`, `environment::rejects_unusable_packages` |
+| Find daemon environment variables inside a sandbox | `mcp::sandboxes_reach_neither_the_daemon_nor_its_environment`, `runtime::the_host_is_out_of_reach` |
+| Break the wrapper that runs commands and saves their state | The property test `shell::arbitrary_commands_do_not_break_the_shell`, and the other tests in `shell` |
+| Take the daemon's port, or a socket it passes on | `service` checks that only systemd and the daemon hold the port, and `mcp::uses_the_socket_from_systemd_and_keeps_it_from_sandboxes` that the socket is close-on-exec |
+| Start the daemon without limits | `service`, as another local user without a delegated cgroup |
+
+Each threat in the [threat model](#threat-model) is covered as follows:
+
+| Threat | Tests |
+|---|---|
+| Reading or changing host files | `runtime::the_host_is_out_of_reach`, `runtime::the_store_is_read_only` |
+| Kernel exploitation | `runtime::the_host_is_out_of_reach` checks that system calls go to gVisor and that the sandbox has no capabilities. An escape from gVisor is a residual risk |
+| Reaching local services or the internet | `runtime::the_host_is_out_of_reach`, `mcp::sandboxes_reach_neither_the_daemon_nor_its_environment` |
+| Exhausting memory, CPU, processes or disk | `service`, `runtime::disk_use_is_limited`, `shell::large_output_is_truncated`, `shell::timeouts_kill_everything_the_command_started`, `manager::tests::the_number_of_shells_is_limited` |
+| Running code on the host through Nix | The package name tests above, and `environment::refuses_packages_that_are_not_cached` |
+| Another local user or process calling the server | `http::requests_need_a_valid_token`, `http::unauthenticated_bodies_are_not_read`, `service` |
+| A web page calling the server, including by DNS rebinding | `http::foreign_hosts_and_origins_are_refused`, `http::an_empty_origin_list_refuses_every_origin` |
+| Another client using someone's shell | `http::shells_belong_to_their_client`, `runtime::tests::ids_are_random_and_safe_in_paths` |
+| A stolen token | `http::revoking_a_token_ends_access_and_shells`, `auth::tests::stores_only_hashes_privately`, `http::tokens_are_never_logged` |
+| Flooding the server | `http::too_many_connections_wait`, `http::slow_clients_are_cut_off`, `http::large_bodies_are_refused`, `manager::tests::the_number_of_shells_is_limited` |
+| Sandboxed code attacking its own shell state | A residual risk |
 
 ## Implementation plan
 

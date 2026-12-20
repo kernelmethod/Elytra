@@ -213,6 +213,55 @@ async fn uses_the_socket_from_systemd_and_keeps_it_from_sandboxes() {
 }
 
 #[tokio::test]
+async fn sandboxes_reach_neither_the_daemon_nor_its_environment() {
+    let Some(setup) = Setup::new("") else {
+        return;
+    };
+    let token = setup.token("laptop");
+    let secret = "elytra-test-secret-value";
+    let daemon = setup.spawn_with_env(&[("ELYTRA_TEST_SECRET", secret)]);
+    let port = daemon
+        .url
+        .split(':')
+        .nth(2)
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap();
+    let client = connect(&daemon.url, &token, &ProtocolVersion::V_2026_07_28).await;
+    let created = call(&client, "create_shell", json!({})).await;
+    let shell = created["shell_id"].as_str().unwrap().to_owned();
+
+    // The daemon's own port, on every loopback name.
+    for host in ["127.0.0.1", "localhost", "::1"] {
+        let result = run(
+            &client,
+            &shell,
+            &format!("timeout 5 bash -c 'echo > /dev/tcp/{host}/{port}' 2>&1"),
+        )
+        .await;
+        assert_ne!(result["exit_code"], 0, "{host}: {result}");
+    }
+
+    // Neither the shell nor any process in the sandbox has the daemon's
+    // variables, and no file the sandbox can read mentions them.
+    let result = run(
+        &client,
+        &shell,
+        "env; cat /proc/*/environ | tr '\\0' '\\n'; \
+         grep -rs ELYTRA_TEST_SECRET /etc /run /tmp /root /workspace; true",
+    )
+    .await;
+    let output = result["stdout"].as_str().unwrap();
+    assert!(output.contains("PATH="), "{result}");
+    assert!(!output.contains("ELYTRA_TEST_SECRET"), "{output}");
+    assert!(!output.contains(secret), "{output}");
+
+    call(&client, "destroy_shell", json!({ "shell_id": shell })).await;
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn disconnecting_cancels_the_command() {
     let Some(setup) = Setup::new("") else {
         return;

@@ -404,6 +404,56 @@ mod tests {
         }
     }
 
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+
+        /// Names are TOML keys in the tokens file, so they must come back as
+        /// they went in.
+        #[test]
+        fn client_names_survive_the_tokens_file(
+            names in proptest::collection::btree_set("[A-Za-z0-9_][A-Za-z0-9._-]{0,63}", 1..5),
+        ) {
+            let (_dir, path) = setup();
+            for client in &names {
+                create(&path, &name(client)).unwrap();
+            }
+            let listed: Vec<String> = list(&path)
+                .unwrap()
+                .into_iter()
+                .map(|(client, _)| client.into())
+                .collect();
+            proptest::prop_assert_eq!(listed, names.into_iter().collect::<Vec<_>>());
+        }
+
+        /// Only the exact token, after the scheme, is accepted.
+        #[test]
+        fn only_the_token_itself_is_accepted(value in "[ -~]{0,90}") {
+            let (_dir, path) = setup();
+            let token = create(&path, &name("laptop")).unwrap();
+            let file = TokenFile::open(path, |_| {}).unwrap();
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            for value in [value.clone(), format!("Bearer {value}"), format!("Bearer {token}{value}")] {
+                let headers = headers(&[&value]);
+                let accepted = runtime.block_on(file.authenticate(&headers)).is_some();
+                let exact = bearer_token(&headers) == Some(token.as_str());
+                proptest::prop_assert_eq!(accepted, exact, "{}", value);
+            }
+        }
+
+        #[test]
+        fn client_names_are_plain(client in ".{0,80}") {
+            if let Ok(parsed) = client.parse::<ClientName>() {
+                let parsed: String = parsed.into();
+                proptest::prop_assert!(parsed.len() <= 64);
+                proptest::prop_assert!(!parsed.starts_with(['-', '.']));
+                let plain = parsed
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+                proptest::prop_assert!(plain);
+            }
+        }
+    }
+
     #[test]
     fn stores_only_hashes_privately() {
         let (_dir, path) = setup();

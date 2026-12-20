@@ -1,10 +1,29 @@
 # Elytra
 
-Nix + gVisor-mediated sandbox MCP server.
+Elytra is an MCP server that gives an LLM a shell in a [gVisor](https://gvisor.dev) sandbox, with tools from a pinned nixpkgs. It runs as a daemon on your machine, and serves MCP over HTTP to clients that present a token.
 
-Status: early development; see the [design](docs/design.md) for the plan. The security tests and the documentation of residual risks are still to come.
+- **Isolated.** Commands run under gVisor's kernel, see only the Nix store paths of the packages they asked for, read-only, and have no network.
+- **Limited.** Each sandbox gets its own cgroup with limits on memory, CPU and processes, a size-capped disk, and time and output limits on every command.
+- **Like a shell.** Files, the working directory, exported variables and background processes persist between calls, and survive the client disconnecting.
+- **No root and no images.** Packages come from the Nix binary cache, by name. The daemon runs as an ordinary user.
 
-## On NixOS
+The [design](docs/design.md) describes how it works and why.
+
+## Tools
+
+| Tool | Does |
+|---|---|
+| `create_shell` | Starts a sandbox with the base packages (bash, coreutils, grep, sed, awk, find, tar, gzip, procps and CA certificates) and any nixpkgs attributes the client names, such as `jq` or `python3Packages.requests`. Returns a `shell_id` |
+| `shell` | Runs a bash command in a shell, with optional input and timeout. Returns the exit code, output, duration and working directory |
+| `destroy_shell` | Deletes a shell and its files |
+
+A shell that isn't used for four hours, or that is a day old, is deleted.
+
+## Installation
+
+Elytra is a Nix flake, for x86_64 and aarch64 Linux. It needs cgroups v2, unprivileged user namespaces and a Nix daemon with access to a binary cache.
+
+### NixOS
 
 ```nix
 {
@@ -14,38 +33,160 @@ Status: early development; see the [design](docs/design.md) for the plan. The se
     nixosConfigurations.example = nixpkgs.lib.nixosSystem {
       modules = [
         elytra.nixosModules.default
-        { services.elytra.enable = true; }
+        {
+          services.elytra = {
+            enable = true;
+            settings.limits.memory = "4GiB";
+          };
+        }
       ];
     };
   };
 }
 ```
 
-systemd holds `127.0.0.1:7357` and starts the service on the first connection, in a cgroup of its own where Elytra enforces each sandbox's limits. `services.elytra.settings` takes the configuration below. Create tokens as the service's user:
+The module runs Elytra as the `elytra` user. systemd holds `127.0.0.1:7357` (`services.elytra.listen`) and starts the service on the first connection, in a cgroup delegated to it. `services.elytra.settings` takes the [configuration](#configuration). Create tokens as the service's user:
 
 ```sh
 sudo -u elytra elytra --config /etc/elytra/config.toml token create laptop
 ```
 
-## Elsewhere
+### Other Linux systems
 
-Elytra needs a cgroup v2 subtree delegated to it, to limit each sandbox's memory, CPU and processes. Without one it refuses to start: run it as a systemd service with `Delegate=yes` and `OOMPolicy=continue`. `elytra doctor` checks for this and everything else it needs.
+Install the package with `nix profile install github:kernelmethod/Elytra`, or build it with `nix build`. Elytra pins its own Nix, nixpkgs and gVisor, so it needs nothing else from the system.
 
-```sh
-elytra token create laptop    # prints the token once
-elytra daemon                 # serves http://127.0.0.1:7357/mcp
+Elytra refuses to start unless it can enforce its limits, which takes a cgroup subtree delegated to it. Run it as a systemd service with `Delegate=yes` and `OOMPolicy=continue`, preferably as a user of its own and with a socket unit holding the port. `nix/module.nix` is the reference: its service and socket units carry over to other systems.
+
+`elytra doctor` checks everything the daemon needs, as the user that will run it, and says what is missing:
+
+```console
+$ elytra doctor
+ok       nix: the Nix store has the pinned nixpkgs
+ok       gvisor: runsc version ...
+ok       user namespaces: this user can create them and mount in them
+ok       limits: the cgroup /sys/fs/cgroup/... is delegated
+ok       state directory: ... can be used
+ok       port: 127.0.0.1:7357 is free
+warning  tokens: no client has a token yet; create one with `elytra token create <client>`
 ```
 
-Clients send the token in the `Authorization` header. For Claude Code:
+On Ubuntu, AppArmor stops unprivileged programs from mounting in a user namespace, unless `kernel.apparmor_restrict_unprivileged_userns` is 0.
+
+For development without a delegated cgroup, `limits.enforcement = "none"` runs sandboxes without limits on memory, CPU and processes. Don't run untrusted code that way.
+
+## Clients and tokens
+
+Each client gets a token of its own:
+
+```sh
+elytra token create laptop     # prints the token once; only its hash is kept
+elytra token list              # shows the clients and when their tokens were made
+elytra token revoke laptop     # ends the client's access and deletes its shells
+```
+
+Changes take effect within a second, without a restart. Clients send the token in the `Authorization` header to `http://127.0.0.1:7357/mcp`. For Claude Code:
 
 ```sh
 claude mcp add --transport http elytra http://127.0.0.1:7357/mcp \
   --header "Authorization: Bearer <token>"
 ```
 
-`elytra token list` shows the clients, and `elytra token revoke laptop` ends a client's access and its shells, without a restart. The configuration is read from `elytra/config.toml` in `$XDG_CONFIG_HOME`; the design lists the settings.
+Other clients that support the streamable HTTP transport and custom headers work the same way. Elytra supports MCP revisions `2025-11-25` and `2026-07-28`, without sessions. It doesn't support OAuth.
 
-For development without a delegated cgroup, `limits.enforcement = "none"` runs sandboxes without limits. Don't run untrusted code that way.
+Anything that can read a client's configuration can use its token. Give each client its own token, so that one can be revoked without the others.
+
+## Behind a reverse proxy
+
+Elytra only listens on loopback and doesn't do TLS. To reach it from another machine, put a reverse proxy or a tunnel in front of it, which terminates TLS, and add the name clients use to `http.allowed_hosts`. Otherwise Elytra refuses requests whose `Host` isn't a loopback name, which protects against DNS rebinding.
+
+```toml
+[http]
+allowed_hosts = ["elytra.example.com"]
+```
+
+With Caddy:
+
+```
+elytra.example.com {
+    reverse_proxy 127.0.0.1:7357
+}
+```
+
+With nginx, turn off buffering, so that progress and keep-alive messages arrive as they are sent, and allow for the longest command:
+
+```nginx
+location /mcp {
+    proxy_pass http://127.0.0.1:7357;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_buffering off;
+    proxy_read_timeout 15m;
+}
+```
+
+A command that is still running after 35 seconds gets a server-sent event stream, with a comment every 15 seconds, so idle timeouts of proxies don't end it. If the connection breaks, the command is cancelled.
+
+Browsers send an `Origin` header, which Elytra refuses unless it is in `http.allowed_origins`. Only add origins for browser-based clients you trust.
+
+## Configuration
+
+A TOML file, by default `elytra/config.toml` in `$XDG_CONFIG_HOME`, or the file given with `--config`. Every key is optional, and unknown keys are an error. These are the defaults:
+
+```toml
+[daemon]
+# state_dir = "..."         default: elytra-<uid> in $TMPDIR
+
+[http]
+listen = "127.0.0.1:7357"   # loopback addresses only
+allowed_hosts = []          # added to the loopback names, for a reverse proxy
+allowed_origins = []        # browser origins, such as "https://app.example.com"
+max_body = "1MiB"
+
+[auth]
+# tokens_file = "..."       default: $XDG_CONFIG_HOME/elytra/tokens.toml
+
+[sandbox]
+platform = "systrap"        # or "kvm", which needs access to /dev/kvm
+max_sandboxes = 16
+max_sandboxes_per_client = 8
+idle_timeout = "4h"         # how long an unused shell is kept
+max_lifetime = "24h"
+
+[limits]
+enforcement = "required"    # or "none", for development only
+memory = "2GiB"             # per sandbox, including gVisor itself; no swap
+cpus = 2
+tasks = 1024                # processes and threads, including gVisor's own
+disk = "4GiB"               # files written in the sandbox
+default_timeout = "2m"      # for a command
+max_timeout = "10m"
+
+[packages]
+policy = "any"              # or "allowlist", for only `allow`, or "none"
+extra = []                  # added to the base set in every shell
+allow = []
+keep_unused = "7d"          # how long to keep an environment no shell uses
+```
+
+A sandbox that exceeds its memory or task limit is stopped with its files, and the client is told which limit it hit. The limits are ceilings, not reservations: size `max_sandboxes` for the host.
+
+Packages must be in the binary cache: Elytra never builds them. The first shell with a new set of packages waits for them to download.
+
+`network.mode = "proxy"` and `[mounts]` are planned, and refused until they are implemented.
+
+## Security
+
+Elytra treats everything in a sandbox, and every tool argument, as untrusted, since an LLM can be prompt-injected or run a hostile dependency. It treats every local user and process, and every web page in a local browser, as untrusted until it presents a token. The [threat model](docs/design.md#threat-model) lists each threat and its mitigation, and the [tests](docs/design.md#testing) show that the attacks fail.
+
+What Elytra doesn't protect against:
+
+- **A gVisor escape** gives the attacker the privileges of the user that runs the daemon. Run it as a user of its own, as the NixOS module does.
+- **A token gives full use of the tools.** MCP clients often keep tokens in plain-text configuration, and anything that can read that file can use the server as that client.
+- **Requests with the same token aren't isolated from each other**, apart from shell IDs being secret. Clients that mustn't share shells need their own tokens.
+- **Loopback traffic isn't encrypted.** If the daemon isn't running and nothing holds its port, another local user can listen on it and collect tokens from clients that connect. Socket activation, as in the NixOS module, keeps the port held.
+- **Code in a sandbox can change that sandbox's saved state**, such as its variables and working directory. This only affects that sandbox, and Elytra never interprets the state.
+- **Package downloads use the host's disk and bandwidth**, and any client can ask for any package in nixpkgs unless `packages.policy` says otherwise.
+- **Limits include gVisor's own use**, so a sandbox has a little less than its memory limit, and its task limit only approximates the number of processes in it.
 
 ## Development
 
@@ -56,6 +197,4 @@ nix flake check    # formatting, Clippy, unit tests and the NixOS VM test, as in
 nix build
 ```
 
-The VM test checks the service, its limits and its refusals in a virtual machine, and needs KVM.
-
-Integration tests need a working Nix store, a binary cache and unprivileged user namespaces, and skip themselves if something is missing. Set `ELYTRA_REQUIRE_INTEGRATION=1` to make that a failure.
+Integration tests need a working Nix store, a binary cache and unprivileged user namespaces, and skip themselves if something is missing. Set `ELYTRA_REQUIRE_INTEGRATION=1` to make that a failure. The VM test checks the NixOS service, its limits and its refusals, and needs KVM.

@@ -544,3 +544,103 @@ async fn commands_are_not_visible_on_the_host() {
 
     fixture.runtime.destroy(&id).await.unwrap();
 }
+
+/// Pieces that could confuse the wrapper that runs a command and saves its state.
+const PIECES: &[&str] = &[
+    "'",
+    "\"",
+    "`",
+    "\\",
+    "$(",
+    "(",
+    ")",
+    "{",
+    "}",
+    ";",
+    "&",
+    "|",
+    "\n",
+    "#",
+    " ",
+    "\r",
+    "<< EOF\n",
+    "EOF",
+    "exit 3",
+    "return 4",
+    "exec 1>&-",
+    "exec 2>&-",
+    "exec 0<&-",
+    "set -e",
+    "set -u",
+    "set -o pipefail",
+    "trap 'echo trapped' EXIT",
+    "cd /tmp",
+    "cd /",
+    "export A=1",
+    "unset PWD",
+    "shopt -s extglob",
+    "alias echo=false",
+    "kill $$",
+    "kill -STOP $$",
+    "ELYTRA",
+    "/run/elytra/ready",
+    "printf '\\0'",
+    "echo é",
+];
+
+fn arbitrary_command() -> impl proptest::strategy::Strategy<Value = String> {
+    use proptest::prelude::*;
+    let piece = prop_oneof![
+        3 => proptest::sample::select(PIECES).prop_map(str::to_owned),
+        1 => "\\PC{0,8}",
+    ];
+    proptest::collection::vec(piece, 0..12).prop_map(|pieces| pieces.concat())
+}
+
+/// Quotes text for bash.
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// Whatever a command contains, the call ends, and the next one runs in a working
+/// shell with the variables from before.
+#[test]
+fn arbitrary_commands_do_not_break_the_shell() {
+    use proptest::test_runner::{Config, TestRunner};
+
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let Some(fixture) = runtime.block_on(Fixture::new(&[])) else {
+        return;
+    };
+    let id = runtime.block_on(fixture.start());
+    assert_prints(&runtime.block_on(fixture.run(&id, "export KEPT=kept")), "");
+
+    let config = Config {
+        cases: 48,
+        failure_persistence: None,
+        ..Config::default()
+    };
+    let mut runner = TestRunner::new(config);
+    runner
+        .run(
+            &(arbitrary_command(), "[^\\x00]{0,200}"),
+            |(command, text)| {
+                let result = runtime.block_on(fixture.run_for(&id, &command, LIMIT));
+                assert!(
+                    result.duration < LIMIT + Duration::from_secs(10),
+                    "{result:?}"
+                );
+
+                let result = runtime.block_on(fixture.run(&id, "echo \"$KEPT\""));
+                assert_prints(&result, "kept\n");
+                // Any text survives the trip into the sandbox and back.
+                let echo = format!("printf %s {}", quote(&text));
+                let result = runtime.block_on(fixture.run(&id, &echo));
+                assert_prints(&result, &text);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    runtime.block_on(fixture.runtime.destroy(&id)).unwrap();
+}

@@ -89,6 +89,11 @@ async fn the_host_is_out_of_reach() {
          bin\ndev\netc\nnix\nproc\nroot\nrun\nsys\ntmp\nusr\nvar\nworkspace"
     );
 
+    // System calls go to gVisor's kernel, not the host's.
+    let output = fixture.bash(&id, "cat /proc/version").await;
+    let host = fs::read_to_string("/proc/version").unwrap();
+    assert_ne!(Fixture::check(&output), host.trim_end());
+
     // Neither the daemon's variables nor any privileges get in.
     let output = fixture
         .bash(&id, "tr '\\0' '\\n' < /proc/1/environ | cut -d= -f1 | sort")
@@ -115,6 +120,31 @@ async fn the_host_is_out_of_reach() {
         .bash(&id, "tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '")
         .await;
     assert_eq!(Fixture::check(&output), "lo");
+    // So private addresses, the internet and names are out of reach too.
+    for address in [
+        "10.0.0.1/80",
+        "192.168.1.1/80",
+        "1.1.1.1/443",
+        "example.com/443",
+    ] {
+        let output = fixture
+            .bash(
+                &id,
+                &format!("timeout 5 bash -c 'echo > /dev/tcp/{address}'"),
+            )
+            .await;
+        assert!(!output.status.success(), "{address}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let refused = [
+            "Network is unreachable",
+            "Name or service not known",
+            "Temporary failure in name resolution",
+        ];
+        assert!(
+            refused.iter().any(|reason| stderr.contains(reason)),
+            "{address}: {stderr}"
+        );
+    }
 
     fixture.runtime.destroy(&id).await.unwrap();
 }
@@ -149,7 +179,7 @@ async fn the_store_is_read_only() {
 }
 
 async fn assert_disk_limit(fixture: &Fixture) {
-    let id = fixture.start().await;
+    let (id, other) = tokio::join!(fixture.start(), fixture.start());
     let limit = usize::try_from(DISK.bytes()).unwrap();
 
     // The limit is for all of these together.
@@ -174,10 +204,18 @@ async fn assert_disk_limit(fixture: &Fixture) {
         assert!(written <= half, "{directory}: {written}");
     }
 
-    // The sandbox still works.
+    // The sandbox still works, and the other one has a limit of its own.
     let output = fixture.bash(&id, "stat -c %s /workspace/half").await;
     assert_eq!(Fixture::check(&output), half.to_string());
+    let output = fixture
+        .bash(
+            &other,
+            &format!("head -c {half} /dev/zero > big; stat -c %s big"),
+        )
+        .await;
+    assert_eq!(Fixture::check(&output), half.to_string());
     fixture.runtime.destroy(&id).await.unwrap();
+    fixture.runtime.destroy(&other).await.unwrap();
 }
 
 #[tokio::test]

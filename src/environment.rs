@@ -829,6 +829,48 @@ mod tests {
         assert!("a".repeat(129).parse::<PackageName>().is_err());
     }
 
+    /// What a name may contain: dot-separated parts of letters, digits, `_`
+    /// and `-`, none of them starting with `-`.
+    const NAME: &str = "[A-Za-z0-9_][A-Za-z0-9_-]{0,9}(\\.[A-Za-z0-9_][A-Za-z0-9_-]{0,9}){0,3}";
+
+    proptest::proptest! {
+        #[test]
+        fn names_from_the_grammar_are_accepted(name in NAME) {
+            let parsed = name.parse::<PackageName>().unwrap();
+            proptest::prop_assert_eq!(parsed.as_str(), name);
+        }
+
+        /// Whatever is accepted can't be read as Nix syntax, a path or an
+        /// option, and whatever is refused is echoed back only in part.
+        #[test]
+        fn anything_accepted_is_a_plain_attribute_path(
+            name in proptest::prop_oneof![
+                proptest::string::string_regex(".{0,200}").unwrap(),
+                proptest::string::string_regex("[a-z.${}()\"'/ -]{0,20}").unwrap(),
+                proptest::strategy::Strategy::prop_map(NAME, |name| format!("{name}\n")),
+            ],
+        ) {
+            match name.parse::<PackageName>() {
+                Ok(parsed) => {
+                    let name = parsed.as_str();
+                    proptest::prop_assert!(name.len() <= PackageName::MAX_LENGTH);
+                    let plain = name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
+                    proptest::prop_assert!(plain);
+                    proptest::prop_assert!(!name.starts_with(['-', '.']));
+                    proptest::prop_assert!(!name.ends_with('.') && !name.contains(".."));
+                    proptest::prop_assert!(!name.contains(".-"));
+                }
+                Err(error) => {
+                    // Escaped, a character takes at most 10, as in `\u{10ffff}`.
+                    let shown = error.to_string().chars().count();
+                    proptest::prop_assert!(shown < PackageName::MAX_LENGTH * 10 + 120);
+                }
+            }
+        }
+    }
+
     #[test]
     fn rejected_names_are_shortened_in_the_message() {
         let error = "é".repeat(10_000).parse::<PackageName>().unwrap_err();
