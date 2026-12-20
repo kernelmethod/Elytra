@@ -70,20 +70,16 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
-    // This must stay ahead of anything that could start a thread.
-    if let Command::Launch { view, command } = &cli.command {
-        match launch::launch(view, command)? {}
-    }
-
-    let config = load_config(cli.config)?;
     let name = match cli.command {
-        Command::Daemon => return run_daemon(&config),
+        // This must stay ahead of anything that could start a thread.
+        Command::Launch { view, command } => match launch::launch(&view, &command)? {},
+        Command::Daemon => return run_daemon(&load_config(cli.config)?),
         Command::Token(TokenCommand::Create { .. }) => "token create",
         Command::Token(TokenCommand::List) => "token list",
         Command::Token(TokenCommand::Revoke { .. }) => "token revoke",
         Command::Doctor => "doctor",
-        Command::Launch { .. } => unreachable!("handled above"),
     };
+    load_config(cli.config)?;
     bail!("`elytra {name}` isn't implemented yet");
 }
 

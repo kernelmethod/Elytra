@@ -262,6 +262,23 @@ async fn shells_have_a_maximum_lifetime() {
     assert_eq!((manager.backend().sandboxes(), manager.shells()), (0, 0));
 }
 
+/// An operator may write a huge duration to mean "never".
+#[tokio::test(start_paused = true)]
+async fn limits_can_be_practically_infinite() {
+    let sandbox = Sandbox {
+        max_sandboxes: 1,
+        idle_timeout: Duration::MAX,
+        max_lifetime: Duration::MAX,
+        ..Sandbox::default()
+    };
+    let manager = Manager::new(Fake::default(), sandbox, &Limits::default());
+    let shell = manager.open("alice").await;
+    manager.pass(1000 * HOUR).await;
+    manager.call("alice", &shell, "true").await.unwrap();
+    let error = manager.create(&client("alice"), &[]).await.unwrap_err();
+    assert!(error.to_string().contains("expires in"), "{error}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn calls_to_one_shell_take_turns() {
     let manager = manager();

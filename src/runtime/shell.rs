@@ -174,7 +174,7 @@ impl Runtime {
             })?;
         let stdin = client.stdin.take();
         let pipes = client.stdout.take().zip(client.stderr.take());
-        let (stdout_pipe, stderr_pipe) = pipes.expect("both were just requested");
+        let (stdout_pipe, stderr_pipe) = pipes.ok_or(RuntimeError::Failed(ACTION))?;
 
         let mut stdout = Capture::default();
         let mut stderr = Capture::default();
@@ -276,7 +276,8 @@ impl Runtime {
                 .stderr(Stdio::piped())
                 .spawn()?;
             let pipes = client.stdout.take().zip(client.stderr.take());
-            let (stdout_pipe, stderr_pipe) = pipes.expect("both were just requested");
+            let (stdout_pipe, stderr_pipe) =
+                pipes.ok_or_else(|| io::Error::other("runsc has no output"))?;
             tokio::try_join!(stdout.fill(stdout_pipe), stderr.fill(stderr_pipe))?;
             client.wait().await
         })

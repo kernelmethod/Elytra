@@ -3,6 +3,16 @@
 //! Each test uses its own set of packages, because the resulting store paths
 //! would otherwise be kept alive by the other tests' garbage collector roots.
 
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::string_slice,
+    clippy::unwrap_used,
+    reason = "a panic is how a test fails"
+)]
+
 mod common;
 
 use std::{

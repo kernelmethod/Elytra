@@ -8,6 +8,20 @@ publish = false
 [lints.rust]
 unsafe_code = "deny"
 
+# Anything that could panic. Tests may, see `lib.rs`.
+[lints.clippy]
+arithmetic_side_effects = "deny"
+expect_used = "deny"
+get_unwrap = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+string_slice = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+unwrap_used = "deny"
+
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }

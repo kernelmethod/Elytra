@@ -29,28 +29,26 @@ impl Capture {
     /// Reads until the end of the stream. What was read is kept if this is
     /// dropped before that.
     pub(super) async fn fill(&mut self, mut stream: impl AsyncRead + Unpin) -> io::Result<()> {
-        let mut buffer = vec![0; 16 * 1024];
-        loop {
-            match stream.read(&mut buffer).await? {
-                0 => return Ok(()),
-                count => self.push(&buffer[..count]),
-            }
+        let mut buffer = Vec::with_capacity(16 * 1024);
+        while stream.read_buf(&mut buffer).await? > 0 {
+            self.push(&buffer);
+            buffer.clear();
         }
+        Ok(())
     }
 
     fn push(&mut self, data: &[u8]) {
-        self.total += data.len() as u64;
-        let (head, tail) = data.split_at(data.len().min(KEEP - self.head.len()));
+        self.total = self.total.saturating_add(data.len() as u64);
+        let room = KEEP.saturating_sub(self.head.len());
+        let (head, tail) = data.split_at(room.min(data.len()));
         self.head.extend_from_slice(head);
         self.tail.extend(tail);
         self.tail.drain(..self.tail.len().saturating_sub(KEEP));
     }
 
     pub(super) fn finish(mut self) -> StreamOutput {
-        let kept = self.head.len() + self.tail.len();
-        let tail = self.tail.make_contiguous();
-        if self.total == kept as u64 {
-            self.head.extend_from_slice(tail);
+        if self.omitted() == 0 {
+            self.head.extend(self.tail);
             return StreamOutput {
                 text: String::from_utf8_lossy(&self.head).into_owned(),
                 omitted: 0,
@@ -58,26 +56,39 @@ impl Capture {
         }
 
         // Leave out characters that were cut in half.
-        let head = &self.head[..self.head.len() - partial_character(&self.head)];
+        let complete = self
+            .head
+            .len()
+            .saturating_sub(partial_character(&self.head));
+        self.head.truncate(complete);
         let continuation = |byte: &&u8| (0x80..0xc0).contains(*byte);
-        let tail = &tail[tail.iter().take(3).take_while(continuation).count()..];
-        let omitted = self.total - (head.len() + tail.len()) as u64;
+        let partial = self.tail.iter().take(3).take_while(continuation).count();
+        self.tail.drain(..partial);
+
+        let omitted = self.omitted();
         StreamOutput {
             text: format!(
                 "{}\n[{omitted} bytes omitted]\n{}",
-                String::from_utf8_lossy(head),
-                String::from_utf8_lossy(tail)
+                String::from_utf8_lossy(&self.head),
+                String::from_utf8_lossy(self.tail.make_contiguous())
             ),
             omitted,
         }
+    }
+
+    fn omitted(&self) -> u64 {
+        self.total
+            .saturating_sub(self.head.len() as u64)
+            .saturating_sub(self.tail.len() as u64)
     }
 }
 
 /// Returns the length of the incomplete character at the end, if there is one.
 fn partial_character(bytes: &[u8]) -> usize {
-    (1..=bytes.len().min(3))
-        .find(|&length| {
-            let needed = match bytes[bytes.len() - length] {
+    (1..=3)
+        .zip(bytes.iter().rev())
+        .find(|&(length, byte)| {
+            let needed = match byte {
                 0xc2..=0xdf => 2,
                 0xe0..=0xef => 3,
                 0xf0..=0xf4 => 4,
@@ -85,7 +96,7 @@ fn partial_character(bytes: &[u8]) -> usize {
             };
             length < needed
         })
-        .unwrap_or(0)
+        .map_or(0, |(length, _)| length)
 }
 
 #[cfg(test)]

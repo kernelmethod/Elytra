@@ -313,10 +313,11 @@ impl EnvironmentBuilder {
                 receiver
             }
         };
-        match result.wait_for(Option::is_some).await {
-            Ok(result) => result.clone().expect("the result was just checked"),
-            Err(_) => Err(Arc::new(EnvironmentError::Interrupted)),
-        }
+        let result = result.wait_for(Option::is_some).await;
+        result
+            .ok()
+            .and_then(|result| result.clone())
+            .unwrap_or_else(|| Err(Arc::new(EnvironmentError::Interrupted)))
     }
 
     /// Removes the environments that nobody has used for this long, as well as
@@ -612,7 +613,10 @@ async fn evaluate(names: &BTreeSet<PackageName>) -> Result<Evaluation, Environme
     const ACTION: &str = "evaluate the packages";
 
     let names: Vec<_> = names.iter().map(PackageName::as_str).collect();
-    let names = serde_json::to_string(&names).expect("strings always serialise");
+    let names = serde_json::to_string(&names).map_err(|error| {
+        tracing::error!(%error, "couldn't serialise the package names");
+        EnvironmentError::Nix(ACTION)
+    })?;
     let mut command = nix("nix-instantiate");
     command
         .args(["--eval", "--strict", "--json", "--read-write-mode"])

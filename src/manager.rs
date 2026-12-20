@@ -203,21 +203,20 @@ impl Shell {
     /// Waits until the shell stops being usable.
     async fn closing(&self) -> CloseReason {
         let mut phase = self.phase.subscribe();
-        loop {
-            if let Phase::Closing(reason) | Phase::Gone(reason) = *phase.borrow_and_update() {
-                return reason;
-            }
-            phase
-                .changed()
-                .await
-                .expect("the sender is part of the shell");
+        let closing = phase.wait_for(|phase| matches!(phase, Phase::Closing(_) | Phase::Gone(_)));
+        match closing.await.as_deref() {
+            Ok(Phase::Closing(reason) | Phase::Gone(reason)) => *reason,
+            // The sender is part of the shell, so there always is a reason.
+            _ => CloseReason::Died,
         }
     }
 
     async fn gone(&self) {
         let mut phase = self.phase.subscribe();
-        let gone = phase.wait_for(|phase| matches!(phase, Phase::Gone(_)));
-        gone.await.expect("the sender is part of the shell");
+        // This can't fail, for the same reason.
+        let _ = phase
+            .wait_for(|phase| matches!(phase, Phase::Gone(_)))
+            .await;
     }
 }
 
@@ -234,14 +233,19 @@ struct Entry {
 }
 
 impl Entry {
-    /// Returns when the shell will end if nothing else happens, and why.
-    fn expiry(&self, limits: &Sandbox) -> (Instant, CloseReason) {
-        let too_old = (self.created + limits.max_lifetime, CloseReason::TooOld);
-        if self.calls > 0 || self.environment.is_none() {
-            return too_old;
+    /// Returns how long the shell will last if nothing else happens, and why it
+    /// will end then.
+    fn time_left(&self, limits: &Sandbox) -> (Duration, CloseReason) {
+        let until_too_old = limits.max_lifetime.saturating_sub(self.created.elapsed());
+        if self.calls == 0 && self.environment.is_some() {
+            let until_idle = limits
+                .idle_timeout
+                .saturating_sub(self.idle_since.elapsed());
+            if until_idle < until_too_old {
+                return (until_idle, CloseReason::Idle);
+            }
         }
-        let idle = (self.idle_since + limits.idle_timeout, CloseReason::Idle);
-        if idle.0 < too_old.0 { idle } else { too_old }
+        (until_too_old, CloseReason::TooOld)
     }
 }
 
@@ -278,7 +282,7 @@ struct Call<B> {
 impl<B> Drop for Call<B> {
     fn drop(&mut self) {
         if let Some(entry) = self.inner.registry().shells.get_mut(&self.shell.id) {
-            entry.calls -= 1;
+            entry.calls = entry.calls.saturating_sub(1);
             entry.idle_since = Instant::now();
         }
     }
@@ -413,11 +417,10 @@ impl<B: Backend> Manager<B> {
     /// Ends the shells that have expired. This has to be called regularly. It
     /// doesn't wait until they are gone.
     pub fn expire(&self) {
-        let now = Instant::now();
         let registry = self.0.registry();
         for entry in registry.shells.values() {
-            let (expiry, reason) = entry.expiry(&self.0.sandbox);
-            if expiry <= now {
+            let (left, reason) = entry.time_left(&self.0.sandbox);
+            if left.is_zero() {
                 self.close_locked(&entry.shell, reason);
             }
         }
@@ -445,9 +448,9 @@ impl<B: Backend> Manager<B> {
         };
         let next_expiry = own()
             .map(|entry| {
-                let left = entry.expiry(limits).0.saturating_duration_since(now);
+                let (left, _) = entry.time_left(limits);
                 // Never too early, and without a long fraction.
-                Duration::from_secs(left.as_secs() + 1)
+                Duration::from_secs(left.as_secs().saturating_add(1))
             })
             .min();
         let at_limit = |count: usize, limit: u32| count >= limit as usize;
@@ -469,7 +472,7 @@ impl<B: Backend> Manager<B> {
         let turn = Arc::<AsyncMutex<()>>::default();
         let guard = Arc::clone(&turn)
             .try_lock_owned()
-            .expect("nobody else has this yet");
+            .map_err(|_| ManagerError::Interrupted)?;
         let shell = Arc::new(Shell {
             id: SandboxId::random(),
             client: client.clone(),
@@ -511,8 +514,9 @@ impl<B: Backend> Manager<B> {
         if let Phase::Closing(reason) | Phase::Gone(reason) = phase {
             return Err(ManagerError::Closed(reason));
         }
+        // Shells are removed only after closing, so this one is there.
         let entry = registry.shells.get_mut(&shell.id);
-        let entry = entry.expect("shells are removed only after closing");
+        let entry = entry.ok_or(ManagerError::Interrupted)?;
         entry.environment = Some(environment);
         entry.idle_since = Instant::now();
         shell.phase.send_replace(Phase::Open);
@@ -536,7 +540,7 @@ impl<B: Backend> Manager<B> {
             .filter(|entry| *entry.shell.phase.borrow() == Phase::Open)
             .and_then(|entry| {
                 let environment = entry.environment.clone()?;
-                entry.calls += 1;
+                entry.calls = entry.calls.saturating_add(1);
                 Some(Call {
                     inner: Arc::clone(&self.0),
                     shell: Arc::clone(&entry.shell),
@@ -595,7 +599,7 @@ impl<B: Backend> Manager<B> {
         while let Err(error) = self.0.backend.destroy(&shell.id).await {
             tracing::error!(id = %shell.id, %error, "couldn't destroy a sandbox, will try again");
             sleep(delay).await;
-            delay = (delay * 2).min(MAX_RETRY_DELAY);
+            delay = delay.saturating_mul(2).min(MAX_RETRY_DELAY);
         }
         let mut registry = self.0.registry();
         registry.shells.remove(&shell.id);

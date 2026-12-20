@@ -60,14 +60,13 @@ impl Runsc {
         option
     }
 
-    /// The program and the options that every invocation uses.
-    fn base(&self) -> Vec<OsString> {
+    /// The options that every invocation uses.
+    fn options(&self) -> Vec<OsString> {
         let platform = match self.platform {
             Platform::Systrap => "--platform=systrap",
             Platform::Kvm => "--platform=kvm",
         };
         vec![
-            RUNSC.into(),
             self.root_option(),
             "--rootless".into(),
             // Elytra manages cgroups, so runsc must not move the sandbox.
@@ -93,7 +92,8 @@ impl Runsc {
         let mut log_option = OsString::from("--log=");
         log_option.push(log);
 
-        let mut args = self.base();
+        let mut args = vec![RUNSC.into()];
+        args.extend(self.options());
         args.extend([overlay_option, log_option]);
         args.extend(["run", "--detach", "--bundle"].map(OsString::from));
         args.extend([bundle.into(), id.as_str().into()]);
@@ -161,12 +161,9 @@ impl Runsc {
     }
 
     fn command(&self) -> Command {
-        let [program, options @ ..] = &self.base()[..] else {
-            unreachable!("the program always comes first");
-        };
-        let mut command = Command::new(program);
+        let mut command = Command::new(RUNSC);
         command
-            .args(options)
+            .args(self.options())
             .env_clear()
             .stdin(Stdio::null())
             .kill_on_drop(true);

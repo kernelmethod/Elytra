@@ -1,5 +1,15 @@
 //! Runs the binary.
 
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::string_slice,
+    clippy::unwrap_used,
+    reason = "a panic is how a test fails"
+)]
+
 use std::{fs, process::Command};
 
 fn elytra(args: &[&str], config: &str) -> (bool, String) {

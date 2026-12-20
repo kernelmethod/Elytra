@@ -1,5 +1,18 @@
 //! Elytra's library half. The binary in `main.rs` only parses the command line.
 
+// A panic is how a test fails.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::arithmetic_side_effects,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::string_slice,
+        clippy::unwrap_used,
+    )
+)]
+
 pub mod config;
 pub mod daemon;
 pub mod environment;

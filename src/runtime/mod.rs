@@ -64,6 +64,10 @@ impl Borrow<str> for SandboxId {
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "IDs must not be guessable, so there is no safe way to go on"
+)]
 fn random_id() -> String {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).expect("the kernel always provides random bytes");

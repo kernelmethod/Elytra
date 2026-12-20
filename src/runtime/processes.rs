@@ -20,9 +20,9 @@ const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Kills every process that has exactly this argument, and waits until they are
 /// gone. Processes that they were just starting are found too.
 pub(super) async fn kill_by_argument(argument: &OsStr) -> io::Result<()> {
-    let deadline = Instant::now() + EXIT_TIMEOUT;
+    let started = Instant::now();
     while kill_once(argument)? {
-        if Instant::now() > deadline {
+        if started.elapsed() > EXIT_TIMEOUT {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "processes of an earlier daemon didn't stop",
