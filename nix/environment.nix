@@ -5,10 +5,14 @@
 #
 # `names` is a JSON array of attribute paths. It comes from the client, so it is
 # only ever treated as data.
+#
+# The NixOS tests set `asDerivation` to build an environment ahead of time,
+# because the test machines can't download anything.
 {
   nixpkgs,
   system,
   names,
+  asDerivation ? false,
 }:
 let
   # Explicit `config` and `overlays` keep the user's own nixpkgs configuration
@@ -90,7 +94,10 @@ let
   resolved = map (name: { inherit name; } // resolve name) (builtins.fromJSON names);
   env = mkEnv (map (entry: entry.package) resolved);
 in
-{
-  packages = map (entry: removeAttrs entry [ "package" ]) resolved;
-  environment = if lib.all (entry: entry.status == "ok") resolved then env.drvPath else null;
-}
+if asDerivation then
+  env
+else
+  {
+    packages = map (entry: removeAttrs entry [ "package" ]) resolved;
+    environment = if lib.all (entry: entry.status == "ok") resolved then env.drvPath else null;
+  }

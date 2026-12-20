@@ -1,6 +1,7 @@
 //! Starts sandboxes, runs commands in them and removes them again.
 
 mod bundle;
+pub mod cgroup;
 pub mod launch;
 mod output;
 mod processes;
@@ -25,10 +26,12 @@ use crate::{
     files::{create_private_directory, remove_directory},
 };
 
+use cgroup::{Cgroups, Limit};
 use runsc::Runsc;
 
 pub use bundle::WORKDIR;
 pub use output::{KEEP_OUTPUT, StreamOutput};
+pub(crate) use runsc::RUNSC;
 pub use runsc::{Container, ContainerStatus};
 pub use shell::{CommandResult, Ending, MAX_COMMAND, ShellCommand};
 
@@ -90,6 +93,8 @@ pub struct RuntimeOptions {
     pub platform: Platform,
     /// How much each sandbox can write to its file system.
     pub disk: ByteSize,
+    /// Limits everything else, if set.
+    pub cgroups: Option<Cgroups>,
 }
 
 /// Why an operation on a sandbox failed.
@@ -111,6 +116,12 @@ pub enum RuntimeError {
     Interrupted,
     #[error("the sandbox stopped working, so its files and processes are lost")]
     SandboxDied,
+    #[error(
+        "the sandbox exceeded its limit on {}, so it was stopped and its files and processes \
+         are lost",
+        match .0 { Limit::Memory => "memory", Limit::Tasks => "processes and threads" }
+    )]
+    LimitExceeded(Limit),
     #[error("the command {0}")]
     InvalidCommand(&'static str),
 }
@@ -124,6 +135,7 @@ struct Inner {
     launcher: PathBuf,
     disk: ByteSize,
     runsc: Runsc,
+    cgroups: Option<Cgroups>,
 }
 
 impl Runtime {
@@ -153,6 +165,7 @@ impl Runtime {
             launcher: options.launcher,
             disk: options.disk,
             runsc: Runsc::new(runsc_root, options.platform),
+            cgroups: options.cgroups,
         })))
     }
 
@@ -212,6 +225,10 @@ impl Runtime {
     /// This works in any state, including when the sandbox is already gone. If
     /// it fails, it can be tried again.
     pub async fn destroy(&self, id: &SandboxId) -> Result<(), RuntimeError> {
+        // This works even if runsc doesn't respond.
+        if let Some(cgroups) = &self.0.cgroups {
+            cgroups.destroy(id).await?;
+        }
         self.0.runsc.delete(id).await?;
         remove_directory(&self.0.directory(id))?;
         Ok(())
@@ -231,6 +248,9 @@ impl Runtime {
                 Some(id) => _ = ids.insert(id),
                 None => tracing::warn!(?name, "ignoring an unknown file among the sandboxes"),
             }
+        }
+        if let Some(cgroups) = &self.0.cgroups {
+            ids.extend(cgroups.sandboxes()?);
         }
         let records = self.list().await?;
         ids.extend(
@@ -262,8 +282,11 @@ impl Inner {
         bundle::create(&bundle, environment)?;
 
         let mut command = Command::new(&self.launcher);
+        command.arg("__launch");
+        if let Some(cgroups) = &self.cgroups {
+            command.arg("--cgroup").arg(cgroups.create(id)?);
+        }
         command
-            .arg("__launch")
             .arg("--view")
             .arg(&environment.view)
             .arg("--")
@@ -325,6 +348,7 @@ mod tests {
                 launcher: "/unused".into(),
                 platform: Platform::Systrap,
                 disk: ByteSize::mib(1),
+                cgroups: None,
             });
             assert!(result.is_err(), "{state_dir}");
         }

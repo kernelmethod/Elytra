@@ -20,9 +20,10 @@ fn elytra(args: &[&str], config: &str) -> (bool, String) {
         .args(args)
         .arg("--config")
         .arg(&path)
+        // Nothing may touch the real configuration.
+        .env("XDG_CONFIG_HOME", dir.path())
         .output()
         .unwrap();
-    assert!(output.stdout.is_empty());
     let stderr = String::from_utf8(output.stderr).unwrap();
     (output.status.success(), stderr)
 }
@@ -70,10 +71,46 @@ fn missing_default_config_is_fine() {
 }
 
 #[test]
-fn doctor_is_not_implemented_yet() {
-    let (success, stderr) = elytra(&["doctor"], "");
-    assert!(!success);
-    assert!(stderr.contains("isn't implemented yet"), "{stderr}");
+fn doctor_reports_every_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let settings = format!(
+        "[daemon]\nstate_dir = {:?}\n[auth]\ntokens_file = {:?}\n[http]\nlisten = \"127.0.0.1:0\"\n",
+        dir.path().join("state"),
+        dir.path().join("tokens.toml"),
+    );
+    fs::write(&config, settings).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_elytra"))
+        .args(["doctor", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+    let report = String::from_utf8(output.stdout).unwrap();
+    for name in [
+        "nix",
+        "gvisor",
+        "user namespaces",
+        "limits",
+        "state directory",
+        "port",
+        "tokens",
+    ] {
+        let line = report
+            .lines()
+            .find(|line| line[9..].starts_with(&format!("{name}: ")));
+        assert!(line.is_some(), "{name}: {report}");
+    }
+    assert!(
+        report.contains("warning  tokens: no client has a token"),
+        "{report}"
+    );
+    // It succeeds unless something fails, and changes nothing.
+    assert_eq!(
+        output.status.success(),
+        !report.contains("FAILED"),
+        "{report}"
+    );
+    assert!(!dir.path().join("state").exists());
 }
 
 #[test]

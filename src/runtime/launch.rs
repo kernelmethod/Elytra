@@ -23,13 +23,22 @@ use rustix::{
 
 const STORE: &str = "/nix/store";
 
-/// Mounts the store paths that `view` has mount points for, then replaces this
-/// process with `command`. Returns only if something went wrong.
+/// Joins `cgroup`, mounts the store paths that `view` has mount points for,
+/// then replaces this process with `command`. Returns only if something went
+/// wrong.
 ///
 /// The mounts are visible only to `command` and its children, and disappear
-/// with them.
-pub fn launch(view: &Path, command: &[OsString]) -> anyhow::Result<Infallible> {
+/// with them. Everything they start stays in the cgroup.
+pub fn launch(
+    cgroup: Option<&Path>,
+    view: &Path,
+    command: &[OsString],
+) -> anyhow::Result<Infallible> {
     let (program, args) = command.split_first().context("no command to run")?;
+    if let Some(cgroup) = cgroup {
+        fs::write(cgroup.join("cgroup.procs"), "0")
+            .with_context(|| format!("couldn't join the cgroup {}", cgroup.display()))?;
+    }
     enter_namespaces().context("couldn't create a user and mount namespace")?;
     mount_store(view)?;
 

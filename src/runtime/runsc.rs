@@ -13,7 +13,7 @@ use super::{RuntimeError, SandboxId, bundle::AWAIT_INIT};
 use crate::config::{ByteSize, Platform};
 
 /// The pinned `runsc`.
-const RUNSC: &str = env!("ELYTRA_RUNSC");
+pub(crate) const RUNSC: &str = env!("ELYTRA_RUNSC");
 
 /// A sandbox as runsc sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

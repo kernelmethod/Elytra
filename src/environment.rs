@@ -33,10 +33,10 @@ use crate::{
 };
 
 /// The nixpkgs that packages come from, pinned by `flake.lock`.
-const NIXPKGS: &str = env!("ELYTRA_NIXPKGS");
+pub(crate) const NIXPKGS: &str = env!("ELYTRA_NIXPKGS");
 
 /// The directory holding the pinned Nix commands.
-const NIX_BIN: &str = env!("ELYTRA_NIX_BIN");
+pub(crate) const NIX_BIN: &str = env!("ELYTRA_NIX_BIN");
 
 const EXPRESSION: &str = include_str!("../nix/environment.nix");
 

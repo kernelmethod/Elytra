@@ -4,7 +4,17 @@
 //! Until a request has proven who sent it, it gets as little as possible: a
 //! connection that is closed again soon, and no look at its body.
 
-use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    env,
+    net::SocketAddr,
+    os::fd::{FromRawFd, OwnedFd, RawFd},
+    process,
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, bail};
 
 use axum::{
     Router,
@@ -29,6 +39,10 @@ use hyper_util::{
 };
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::never::NeverSessionManager,
+};
+use rustix::{
+    io::{FdFlags, fcntl_setfd},
+    net::{SocketType, sockopt},
 };
 use tokio::{
     net::{TcpListener, TcpStream},
@@ -337,9 +351,49 @@ async fn into_events(response: Response) -> BoxStream<'static, Bytes> {
     }
 }
 
-/// Opens the configured port.
-pub async fn bind(address: SocketAddr) -> std::io::Result<TcpListener> {
-    TcpListener::bind(address).await
+/// Opens the configured port, unless systemd passed one.
+pub async fn listen(address: SocketAddr) -> anyhow::Result<TcpListener> {
+    let listener = match inherited()? {
+        Some(listener) => TcpListener::from_std(listener)?,
+        None => TcpListener::bind(address)
+            .await
+            .with_context(|| format!("couldn't listen on {address}"))?,
+    };
+    // The configuration can't make it listen elsewhere, and neither can systemd.
+    let local = listener.local_addr()?;
+    if !local.ip().is_loopback() {
+        bail!("the socket from systemd listens on {local}, which isn't a loopback address");
+    }
+    Ok(listener)
+}
+
+/// Takes the socket that systemd passed, as with `ListenStream=`.
+#[expect(unsafe_code)]
+fn inherited() -> anyhow::Result<Option<std::net::TcpListener>> {
+    /// The first file descriptor that systemd passes.
+    const FIRST: RawFd = 3;
+
+    let for_this_process = env::var("LISTEN_PID").is_ok_and(|pid| pid == process::id().to_string());
+    if !for_this_process {
+        return Ok(None);
+    }
+    let count = env::var("LISTEN_FDS").unwrap_or_default();
+    if count != "1" {
+        bail!("systemd passed {count:?} sockets instead of one");
+    }
+    // SAFETY: systemd passed this descriptor, and this is the only place that
+    // takes it. Nothing else can have it, because it was open all along.
+    let socket = unsafe { OwnedFd::from_raw_fd(FIRST) };
+    // Sandboxes must never inherit it: they could accept connections.
+    fcntl_setfd(&socket, FdFlags::CLOEXEC)?;
+    let is_listening = sockopt::socket_type(&socket).is_ok_and(|kind| kind == SocketType::STREAM)
+        && sockopt::socket_acceptconn(&socket).unwrap_or(false);
+    if !is_listening {
+        bail!("what systemd passed isn't a listening stream socket");
+    }
+    let listener = std::net::TcpListener::from(socket);
+    listener.set_nonblocking(true)?;
+    Ok(Some(listener))
 }
 
 #[cfg(test)]

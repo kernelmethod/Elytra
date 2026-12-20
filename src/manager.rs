@@ -390,9 +390,9 @@ impl<B: Backend> Manager<B> {
                     &command,
                     sender.closed(),
                 ) => match result {
-                    Err(RuntimeError::SandboxDied) => {
+                    Err(error @ (RuntimeError::SandboxDied | RuntimeError::LimitExceeded(_))) => {
                         manager.close(&shell, CloseReason::Died);
-                        Err(ManagerError::Closed(CloseReason::Died))
+                        Err(error.into())
                     }
                     result => result.map_err(Into::into),
                 },

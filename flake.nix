@@ -34,12 +34,18 @@
         }
       );
 
+      nixosModules.default = import ./nix/module.nix self;
+
       checks = forAllSystems (
         system: pkgs:
         let
           package = self.packages.${system}.default;
         in
-        {
+        # The VM test needs KVM, and CI only has x86_64 machines with it.
+        lib.optionalAttrs (system == "x86_64-linux") {
+          service = import ./nix/tests/service.nix { inherit pkgs self nixpkgs; };
+        }
+        // {
           # Building the package runs the unit tests.
           inherit package;
 
@@ -63,7 +69,7 @@
               ''
                 cd ${self}
                 cargo fmt --check
-                nixfmt --check flake.nix nix/*.nix
+                nixfmt --check flake.nix nix/*.nix nix/tests/*.nix
                 touch $out
               '';
         }

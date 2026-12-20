@@ -473,7 +473,10 @@ async fn dead_sandboxes_end_their_shell() {
         manager.call("alice", &shell, "die"),
         manager.call("alice", &shell, "true")
     );
-    assert_closed(died, CloseReason::Died);
+    assert!(
+        matches!(&died, Err(ManagerError::Runtime(error)) if matches!(**error, RuntimeError::SandboxDied)),
+        "{died:?}"
+    );
     assert_closed(waiting, CloseReason::Died);
     assert_not_found(manager.call("alice", &shell, "true").await);
     sleep(SECOND).await;

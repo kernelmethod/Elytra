@@ -82,12 +82,25 @@ impl Setup {
     }
 
     pub fn spawn_with_env(&self, env: &[(&str, &str)]) -> Running {
-        let mut child = Command::new(ELYTRA)
+        let mut command = Command::new(ELYTRA);
+        command.envs(env.iter().copied());
+        self.spawn_command(command)
+    }
+
+    /// Starts the real program through `wrapper`, which runs it with its
+    /// arguments, as `systemd-socket-activate` does.
+    pub fn spawn_through(&self, wrapper: &Path, arguments: &[&str]) -> Running {
+        let mut command = Command::new(wrapper);
+        command.args(arguments).arg(ELYTRA);
+        self.spawn_command(command)
+    }
+
+    fn spawn_command(&self, mut command: Command) -> Running {
+        let mut child = command
             .arg("daemon")
             .arg("--config")
             .arg(self.config())
             .env("NO_COLOR", "1")
-            .envs(env.iter().copied())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();

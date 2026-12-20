@@ -215,7 +215,7 @@ impl Runtime {
             return Err(if self.is_running(id).await? {
                 RuntimeError::Failed(ACTION)
             } else {
-                RuntimeError::SandboxDied
+                self.cause_of_death(id)
             });
         };
         // The state that a killed command saved is gone by now.
@@ -296,10 +296,21 @@ impl Runtime {
     /// Destroys a sandbox that no longer works as it should.
     async fn give_up(&self, id: &SandboxId, reason: &str) -> RuntimeError {
         tracing::warn!(%id, reason, "the sandbox died or is broken");
+        // The cgroup that knows why goes away with the sandbox.
+        let cause = self.cause_of_death(id);
         if let Err(error) = self.destroy(id).await {
             tracing::error!(%id, %error, "couldn't destroy a broken sandbox");
         }
-        RuntimeError::SandboxDied
+        cause
+    }
+
+    /// Explains why a sandbox stopped working, if a limit says why.
+    fn cause_of_death(&self, id: &SandboxId) -> RuntimeError {
+        let cgroups = self.0.cgroups.as_ref();
+        match cgroups.and_then(|cgroups| cgroups.exceeded(id)) {
+            Some(limit) => RuntimeError::LimitExceeded(limit),
+            None => RuntimeError::SandboxDied,
+        }
     }
 
     async fn is_running(&self, id: &SandboxId) -> Result<bool, RuntimeError> {

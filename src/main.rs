@@ -6,6 +6,7 @@ use elytra::{
     auth::{self, ClientName},
     config::{Config, config_directory},
     daemon,
+    doctor::{self, Outcome},
     runtime::launch,
 };
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
@@ -33,6 +34,9 @@ enum Command {
     /// Internal helper that starts a sandbox
     #[command(name = "__launch", hide = true)]
     Launch {
+        /// Cgroup to join first
+        #[arg(long, value_name = "DIRECTORY")]
+        cgroup: Option<PathBuf>,
         /// Directory with a mount point for each store path
         #[arg(long, value_name = "DIRECTORY")]
         view: PathBuf,
@@ -78,7 +82,11 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> anyhow::Result<()> {
     let command = match cli.command {
         // This must stay ahead of anything that could start a thread.
-        Command::Launch { view, command } => match launch::launch(&view, &command)? {},
+        Command::Launch {
+            cgroup,
+            view,
+            command,
+        } => match launch::launch(cgroup.as_deref(), &view, &command)? {},
         command => command,
     };
     let config = load_config(cli.config)?;
@@ -86,7 +94,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Launch { .. } => bail!("unreachable"),
         Command::Daemon => run_daemon(&config),
         Command::Token(command) => run_token(&config, command),
-        Command::Doctor => bail!("`elytra doctor` isn't implemented yet"),
+        Command::Doctor => run_doctor(&config),
     }
 }
 
@@ -110,6 +118,18 @@ fn run_token(config: &Config, command: TokenCommand) -> anyhow::Result<()> {
             auth::revoke(&path, &client)?;
             eprintln!("Revoked. A running daemon ends the client's shells within a second.");
         }
+    }
+    Ok(())
+}
+
+fn run_doctor(config: &Config) -> anyhow::Result<()> {
+    let launcher = env::current_exe().context("couldn't find this program's own path")?;
+    let checks = doctor::run(config, &launcher);
+    for check in &checks {
+        println!("{:<8} {}: {}", check.outcome, check.name, check.message);
+    }
+    if checks.iter().any(|check| check.outcome == Outcome::Failure) {
+        bail!("the daemon can't start or can't run sandboxes");
     }
     Ok(())
 }

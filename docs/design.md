@@ -2,7 +2,7 @@
 
 Elytra is an MCP server that gives an LLM a shell inside a gVisor sandbox whose tools come from Nix. A background daemon creates and manages the sandboxes, and serves MCP over HTTP to clients that present a valid token.
 
-Status: draft. Steps 1 to 6 of the [implementation plan](#implementation-plan) are done. Behaviour marked *verified* was checked with a throwaway prototype; [Verification status](#verification-status) lists what was and wasn't.
+Status: draft. Steps 1 to 7 of the [implementation plan](#implementation-plan) are done. Behaviour marked *verified* was checked with a throwaway prototype; [Verification status](#verification-status) lists what was and wasn't.
 
 ## Goals
 
@@ -359,7 +359,9 @@ Two consequences affect how these limits behave:
 
 The service needs `OOMPolicy=continue`. With systemd's `stop` policy, one sandbox running out of memory would stop the whole daemon.
 
-Until step 7 adds this, the daemon can't enforce these limits and refuses to start by default. After that, it refuses if it can't use cgroups. Setting `limits.enforcement = "none"` overrides this for development, and is logged as a warning and reported by `create_shell`.
+The daemon refuses to start if it can't use cgroups, before it changes anything, and names what is missing; `elytra doctor` runs the same checks. Setting `limits.enforcement = "none"` overrides this for development, and is logged as a warning and reported by `create_shell`.
+
+The NixOS module runs the daemon as its own user, with `Delegate=yes`, `OOMPolicy=continue` and a socket unit that holds the port. Elytra checks that a socket it is passed listens on a loopback address, and marks it close-on-exec so that nothing it starts can accept connections. The unit leaves `/proc` and the cgroup file system as they are, because a user namespace can't mount `/proc` where parts of it are hidden, and Elytra writes to its cgroup.
 
 ### Lifecycle
 
@@ -658,16 +660,18 @@ Checked with a prototype using a recent nixpkgs `gvisor` package. Step reference
 | Allowlist proxy over a Unix socket with `--network=none` | Verified with a minimal proxy |
 | `rmcp` builds with the nixpkgs Rust toolchain | Verified |
 | Leftover sandboxes of a killed daemon are removed, including ones that were still starting | Verified, by integration tests |
-| Memory and task limits through a delegated cgroup | Verified in a NixOS VM; exceeding either one kills the sandbox |
+| Memory and task limits through a delegated cgroup | Verified by a NixOS VM test: exceeding either one ends only that sandbox, the error names the limit, and the daemon and other sandboxes carry on |
+| The daemon refuses to start without a delegated cgroup | Verified by a NixOS VM test, as a second local user |
+| A second local user is refused without a token | Verified by a NixOS VM test |
 | `cgroup.kill` stops a running sandbox, and `runsc delete` then succeeds | Verified |
-| CPU limits | Untested (step 7) |
+| CPU limits | Verified in a NixOS VM: a sandbox with two busy processes and a limit of half a core uses about half a core |
 | Private directory under `$TMPDIR` with a disk-backed overlay on tmpfs | Verified, by an integration test |
 | Bearer tokens checked in `axum` and the client identity reaching a tool handler | Verified |
 | Foreign `Host` and `Origin` rejected with `enforce_origin_validation()` | Verified |
 | One endpoint serving revisions `2025-11-25` and `2026-07-28` without sessions | Verified, by integration tests with the `rmcp` client, and with Claude Code |
 | Closing the response stream cancels the tool call | Verified for both revisions, by integration tests |
 | Token reload and revocation | Verified, by integration tests |
-| Socket activation | Untested (step 7) |
+| Socket activation | Verified by a NixOS VM test, which checks that only systemd and the daemon hold the port, and by an integration test that checks the socket is close-on-exec |
 
 ## Open questions
 

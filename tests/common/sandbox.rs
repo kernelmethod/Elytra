@@ -124,6 +124,7 @@ pub fn runtime(state: &Path, launcher: &str) -> Runtime {
         launcher: launcher.into(),
         platform: Platform::Systrap,
         disk: DISK,
+        cgroups: None,
     })
     .unwrap()
 }

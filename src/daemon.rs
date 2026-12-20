@@ -23,8 +23,15 @@ use crate::{
     files::{check_private_directory, create_private_directory},
     http::{self, Server, ServerLimits},
     manager::{Manager, SandboxBackend},
-    runtime::{Runtime, RuntimeOptions},
+    runtime::{
+        Runtime, RuntimeOptions,
+        cgroup::{self, Cgroups},
+    },
 };
+
+/// Added to errors that mean the limits can't be enforced.
+const ENFORCEMENT_HINT: &str = "can't enforce the limits on memory, CPU and tasks; `elytra doctor` \
+     explains what is missing. For development only, limits.enforcement = \"none\" runs without them";
 
 /// How often to look for expired shells, which is also how late they may end.
 const EXPIRY_INTERVAL: Duration = Duration::from_secs(5);
@@ -51,12 +58,19 @@ impl Daemon {
 
         let state_dir = open_state_dir(config.daemon.state_dir.as_deref())?;
         let lock = lock(&state_dir)?;
+        let cgroups = match config.limits.enforcement {
+            Enforcement::Required => {
+                Some(Cgroups::take_over(&config.limits).context(ENFORCEMENT_HINT)?)
+            }
+            Enforcement::None => None,
+        };
 
         let runtime = Runtime::new(RuntimeOptions {
             state_dir: state_dir.clone(),
             launcher,
             platform: config.sandbox.platform,
             disk: config.limits.disk,
+            cgroups,
         })
         .context("couldn't prepare the state directory")?;
         runtime
@@ -126,9 +140,7 @@ pub async fn run(config: &Config, launcher: PathBuf) -> anyhow::Result<()> {
     let tokens = config.auth.tokens_file()?;
     let tokens = TokenFile::open(tokens, move |clients| manager.set_clients(clients))?;
     let tokens = Arc::new(tokens);
-    let listener = http::bind(config.http.listen)
-        .await
-        .with_context(|| format!("couldn't listen on {}", config.http.listen))?;
+    let listener = http::listen(config.http.listen).await?;
 
     // Revoked clients lose their shells even if they don't make requests.
     let refresh = tokio::spawn({
@@ -165,10 +177,8 @@ pub async fn run(config: &Config, launcher: PathBuf) -> anyhow::Result<()> {
 /// protection or a feature that the operator asked for.
 fn check_supported(config: &Config) -> anyhow::Result<()> {
     match config.limits.enforcement {
-        Enforcement::Required => bail!(
-            "limits on memory, CPU and tasks aren't implemented yet; to run without them, \
-             for development only, set limits.enforcement = \"none\""
-        ),
+        // Before anything changes, such as the state directory.
+        Enforcement::Required => _ = cgroup::check_own_delegation().context(ENFORCEMENT_HINT)?,
         Enforcement::None => tracing::warn!(
             "limits.enforcement is \"none\", so sandboxes can exhaust the host's memory, CPU \
              and process IDs; don't run untrusted code"
@@ -183,14 +193,16 @@ fn check_supported(config: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Where the state is kept unless the configuration says otherwise.
+pub(crate) fn default_state_dir() -> PathBuf {
+    // Others can create this first if `$TMPDIR` is shared, which is why it is
+    // checked before use.
+    env::temp_dir().join(format!("elytra-{}", getuid().as_raw()))
+}
+
 /// Creates the state directory if necessary, and returns its canonical path.
 fn open_state_dir(configured: Option<&Path>) -> anyhow::Result<PathBuf> {
-    let path = match configured {
-        Some(path) => path.to_owned(),
-        // Others can create this first if `$TMPDIR` is shared, which is why it is
-        // checked below.
-        None => env::temp_dir().join(format!("elytra-{}", getuid().as_raw())),
-    };
+    let path = configured.map_or_else(default_state_dir, Path::to_owned);
     create_private_directory(&path)
         .with_context(|| format!("couldn't create {}", path.display()))?;
     check_private_directory(&path)
@@ -200,7 +212,7 @@ fn open_state_dir(configured: Option<&Path>) -> anyhow::Result<PathBuf> {
     fs::canonicalize(&path).with_context(|| format!("couldn't resolve {}", path.display()))
 }
 
-fn lock(state_dir: &Path) -> anyhow::Result<File> {
+pub(crate) fn lock(state_dir: &Path) -> anyhow::Result<File> {
     let path = state_dir.join("daemon.lock");
     let describe = || format!("couldn't lock {}", path.display());
     let file = File::options()
@@ -260,8 +272,6 @@ mod tests {
 
     #[test]
     fn settings_without_effect_are_refused() {
-        let error = unsupported("");
-        assert!(error.contains("limits.enforcement = \"none\""), "{error}");
         let no_limits = "[limits]\nenforcement = \"none\"\n";
         let error = unsupported(&format!("{no_limits}[network]\nmode = \"proxy\""));
         assert!(error.contains("network.mode"), "{error}");

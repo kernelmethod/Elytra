@@ -162,7 +162,7 @@ impl From<ManagerError> for ToolError {
             },
             ManagerError::Runtime(error) => match **error {
                 RuntimeError::InvalidCommand(_) => "invalid_argument",
-                RuntimeError::SandboxDied => "sandbox_died",
+                RuntimeError::SandboxDied | RuntimeError::LimitExceeded(_) => "sandbox_died",
                 RuntimeError::Failed(_)
                 | RuntimeError::TimedOut
                 | RuntimeError::Io(_)

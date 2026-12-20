@@ -13,7 +13,12 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
+use std::{
+    env, fs,
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, RoleClient,
@@ -117,6 +122,94 @@ async fn a_client_can_come_back_to_its_shell() {
     let log = daemon.log.lock().unwrap().clone();
     assert!(log.contains("TRACE"), "{log}");
     assert!(!log.contains(&token["elytra_".len()..]), "{log}");
+}
+
+/// Finds `systemd-socket-activate`, which isn't there in the Nix build sandbox.
+fn socket_activate() -> Option<PathBuf> {
+    let path = env::var_os("PATH")?;
+    env::split_paths(&path)
+        .map(|directory| directory.join("systemd-socket-activate"))
+        .find(|program| program.is_file())
+}
+
+/// The processes of this user that hold a socket, by its `socket:[inode]` name.
+fn holders(socket: &str) -> Vec<u32> {
+    let mut holders = Vec::new();
+    for process in fs::read_dir("/proc").unwrap().map_while(Result::ok) {
+        let Ok(pid) = process.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        // Processes can end, and others' can't be read.
+        let Ok(descriptors) = fs::read_dir(process.path().join("fd")) else {
+            continue;
+        };
+        let holds = descriptors
+            .map_while(Result::ok)
+            .any(|fd| fs::read_link(fd.path()).is_ok_and(|target| target.as_os_str() == socket));
+        if holds {
+            holders.push(pid);
+        }
+    }
+    holders
+}
+
+#[tokio::test]
+async fn uses_the_socket_from_systemd_and_keeps_it_from_sandboxes() {
+    let Some(setup) = Setup::new("") else {
+        return;
+    };
+    let Some(activate) = socket_activate() else {
+        eprintln!("systemd-socket-activate isn't on PATH");
+        return;
+    };
+    let token = setup.token("laptop");
+    // The configuration says port 0: it must use the socket it is given instead.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let address = format!("127.0.0.1:{port}");
+    // It starts the program only when someone connects.
+    let first = std::thread::spawn({
+        let address = address.clone();
+        move || loop {
+            if let Ok(connection) = TcpStream::connect(&address) {
+                return connection;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let daemon = setup.spawn_through(&activate, &["--listen", &address]);
+    drop(first.join().unwrap());
+    assert_eq!(daemon.url, format!("http://{address}/mcp"));
+
+    let socket = fs::read_link(format!("/proc/{}/fd/3", daemon.child.id())).unwrap();
+    let socket = socket.to_string_lossy().into_owned();
+    assert!(socket.starts_with("socket:["), "{socket}");
+    // Sandboxes and Nix must never get it, even if they kept what they inherit.
+    let info = fs::read_to_string(format!("/proc/{}/fdinfo/3", daemon.child.id())).unwrap();
+    let flags = info
+        .lines()
+        .find_map(|line| line.strip_prefix("flags:"))
+        .unwrap();
+    let flags = u32::from_str_radix(flags.trim(), 8).unwrap();
+    assert_ne!(flags & 0o2_000_000, 0, "not close-on-exec: {info}");
+
+    let client = connect(&daemon.url, &token, &ProtocolVersion::V_2026_07_28).await;
+    let created = call(&client, "create_shell", json!({})).await;
+    let shell = created["shell_id"].as_str().unwrap().to_owned();
+    let started = run(
+        &client,
+        &shell,
+        "(sleep 1000 > /dev/null 2>&1 &); echo started",
+    )
+    .await;
+    assert_eq!(started["stdout"], "started\n");
+    assert_eq!(holders(&socket), [daemon.child.id()]);
+
+    call(&client, "destroy_shell", json!({ "shell_id": shell })).await;
+    client.cancel().await.unwrap();
 }
 
 #[tokio::test]
