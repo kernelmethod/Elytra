@@ -103,6 +103,9 @@ pub struct Packages {
     pub extra: Vec<PackageName>,
     /// What clients may request when `policy` is `allowlist`.
     pub allow: Vec<PackageName>,
+    /// How long to keep an environment that no shell uses.
+    #[serde(deserialize_with = "duration")]
+    pub keep_unused: Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -179,6 +182,7 @@ impl Default for Packages {
             policy: PackagePolicy::Any,
             extra: Vec::new(),
             allow: Vec::new(),
+            keep_unused: Duration::from_secs(7 * 24 * 60 * 60),
         }
     }
 }
@@ -394,6 +398,7 @@ mod tests {
             policy = "any"
             extra = []
             allow = []
+            keep_unused = "7d"
 
             [network]
             mode = "none"

@@ -11,12 +11,16 @@ use std::{
 };
 
 use elytra::runtime::{
-    CommandResult, Ending, MAX_COMMAND, RuntimeError, SandboxId, ShellCommand, StreamOutput,
+    CommandResult, ContainerStatus, Ending, MAX_COMMAND, RuntimeError, SandboxId, ShellCommand,
+    StreamOutput,
 };
 
 use common::sandbox::Fixture;
 
 const LONG: Duration = Duration::from_secs(60);
+
+/// A timeout that is long enough for a command to get going on a busy machine.
+const LIMIT: Duration = Duration::from_secs(2);
 
 /// Checks a command that should succeed and print only this.
 #[track_caller]
@@ -366,12 +370,12 @@ async fn timeouts_kill_everything_the_command_started() {
              (trap '' TERM; sleep 1005) &
              (setsid bash -c 'trap \"\" TERM; sleep 1006; :' &)
              sleep 1007",
-            Duration::from_millis(500),
+            LIMIT,
         )
         .await;
     assert_eq!(result.ending, Ending::TimedOut);
     assert_eq!(result.stdout.text, "started\n");
-    assert!(result.duration >= Duration::from_millis(500));
+    assert!(result.duration >= LIMIT);
     assert!(result.duration < Duration::from_secs(10));
     assert_eq!(result.cwd, "/workspace");
     // Only what an earlier call started is still there.
@@ -391,15 +395,14 @@ async fn commands_get_a_chance_to_clean_up() {
     };
     let id = fixture.start().await;
 
-    let limit = Duration::from_millis(500);
-    let script = "(trap 'sleep 0.5; echo cleaned up; exit' TERM; while :; do sleep 0.1; done)";
-    let result = fixture.run_for(&id, script, limit).await;
+    let script = "(trap 'sleep 0.2; echo cleaned up; exit' TERM; while :; do sleep 0.1; done)";
+    let result = fixture.run_for(&id, script, LIMIT).await;
     assert_eq!(result.ending, Ending::TimedOut);
     assert_eq!(result.stdout.text, "cleaned up\n");
 
     // But not for long.
     let script = "trap 'sleep 1000; echo no' TERM; while :; do sleep 0.1; done";
-    let result = fixture.run_for(&id, script, limit).await;
+    let result = fixture.run_for(&id, script, LIMIT).await;
     assert_eq!(result.ending, Ending::TimedOut);
     assert_eq!(result.stdout.text, "");
     assert!(result.duration < Duration::from_secs(10), "{result:?}");
@@ -475,9 +478,21 @@ async fn a_dead_sandbox_is_recognised() {
     assert!(matches!(error, RuntimeError::SandboxDied), "{error:?}");
 
     let second = fixture.start().await;
-    let result = run(&second, "(sleep 0.5; kill -KILL 1) > /dev/null 2>&1 &").await;
+    let wait = "(until [ -e /tmp/die ]; do sleep 0.05; done; kill -KILL 1) > /dev/null 2>&1 &";
+    let result = run(&second, wait).await;
     assert_eq!(result.unwrap().ending, Ending::Exited(0));
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    fixture.bash(&second, "touch /tmp/die").await;
+    let is_running = async || {
+        let sandboxes = fixture.runtime.list().await.unwrap();
+        sandboxes.iter().any(|sandbox| {
+            sandbox.id == second.as_str() && sandbox.status == ContainerStatus::Running
+        })
+    };
+    let deadline = Instant::now() + LONG;
+    while is_running().await {
+        assert!(Instant::now() < deadline, "the sandbox should have died");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let error = run(&second, "true").await.unwrap_err();
     assert!(matches!(error, RuntimeError::SandboxDied), "{error:?}");
 

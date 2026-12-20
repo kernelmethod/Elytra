@@ -1,0 +1,259 @@
+//! Starting up, regular maintenance and shutting down.
+
+use std::{
+    env,
+    fs::{self, File, TryLockError},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, anyhow, bail};
+use rustix::process::getuid;
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    task::{JoinHandle, spawn_blocking},
+    time::{MissedTickBehavior, interval},
+};
+
+use crate::{
+    config::{Config, Enforcement, NetworkMode},
+    environment::{BuildLimits, EnvironmentBuilder},
+    files::{check_private_directory, create_private_directory},
+    manager::{Manager, SandboxBackend},
+    runtime::{Runtime, RuntimeOptions},
+};
+
+/// How often to look for expired shells, which is also how late they may end.
+const EXPIRY_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How often to look for unused environments.
+const ENVIRONMENT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Everything that runs in the background, except for the server.
+pub struct Daemon {
+    manager: Manager<SandboxBackend>,
+    maintenance: JoinHandle<()>,
+    /// Keeps other daemons out of the state directory until this is dropped.
+    _lock: File,
+}
+
+impl Daemon {
+    /// Takes over the state directory and removes what an earlier daemon left
+    /// there. `launcher` is the `elytra` binary.
+    pub async fn start(config: &Config, launcher: PathBuf) -> anyhow::Result<Self> {
+        check_supported(config)?;
+
+        let state_dir = open_state_dir(config.daemon.state_dir.as_deref())?;
+        let lock = lock(&state_dir)?;
+
+        let runtime = Runtime::new(RuntimeOptions {
+            state_dir: state_dir.clone(),
+            launcher,
+            platform: config.sandbox.platform,
+            disk: config.limits.disk,
+        })
+        .context("couldn't prepare the state directory")?;
+        runtime
+            .destroy_leftovers()
+            .await
+            .context("couldn't clean up after an earlier daemon")?;
+
+        let environments = EnvironmentBuilder::new(
+            &state_dir.join("envs"),
+            config.packages.clone(),
+            BuildLimits::default(),
+        )
+        .context("couldn't prepare the state directory")?;
+        let backend = SandboxBackend {
+            environments: environments.clone(),
+            runtime,
+        };
+        let manager = Manager::new(backend, config.sandbox.clone(), &config.limits);
+        let maintenance = tokio::spawn(maintain(
+            manager.clone(),
+            environments,
+            config.packages.keep_unused,
+        ));
+        tracing::info!(state_dir = %state_dir.display(), "ready");
+        Ok(Self {
+            manager,
+            maintenance,
+            _lock: lock,
+        })
+    }
+
+    pub fn manager(&self) -> &Manager<SandboxBackend> {
+        &self.manager
+    }
+
+    /// Destroys every shell.
+    pub async fn shut_down(self) {
+        self.manager.shut_down().await;
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.maintenance.abort();
+    }
+}
+
+/// Runs the daemon until it is told to stop.
+pub async fn run(config: &Config, launcher: PathBuf) -> anyhow::Result<()> {
+    // From here on, these signals don't end the process by themselves.
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let stop = async {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    };
+    tokio::pin!(stop);
+
+    let daemon = tokio::select! {
+        daemon = Daemon::start(config, launcher) => daemon?,
+        // The next start cleans up the rest.
+        () = &mut stop => return Ok(()),
+    };
+    tracing::warn!("the MCP server isn't implemented yet, so clients can't connect");
+    stop.await;
+    tracing::info!("shutting down");
+    daemon.shut_down().await;
+    Ok(())
+}
+
+/// Refuses settings that have no effect yet. Ignoring them would leave out a
+/// protection or a feature that the operator asked for.
+fn check_supported(config: &Config) -> anyhow::Result<()> {
+    match config.limits.enforcement {
+        Enforcement::Required => bail!(
+            "limits on memory, CPU and tasks aren't implemented yet; to run without them, \
+             for development only, set limits.enforcement = \"none\""
+        ),
+        Enforcement::None => tracing::warn!(
+            "limits.enforcement is \"none\", so sandboxes can exhaust the host's memory, CPU \
+             and process IDs; don't run untrusted code"
+        ),
+    }
+    if config.network.mode != NetworkMode::None {
+        bail!("network.mode = \"proxy\" isn't implemented yet");
+    }
+    if !config.mounts.is_empty() {
+        bail!("mounts aren't implemented yet");
+    }
+    Ok(())
+}
+
+/// Creates the state directory if necessary, and returns its canonical path.
+fn open_state_dir(configured: Option<&Path>) -> anyhow::Result<PathBuf> {
+    let path = match configured {
+        Some(path) => path.to_owned(),
+        // Others can create this first if `$TMPDIR` is shared, which is why it is
+        // checked below.
+        None => env::temp_dir().join(format!("elytra-{}", getuid().as_raw())),
+    };
+    create_private_directory(&path)
+        .with_context(|| format!("couldn't create {}", path.display()))?;
+    check_private_directory(&path)
+        .map_err(|error| anyhow!(error).context("the state directory isn't safe to use"))?;
+    // Leftover processes are recognised by this path, so it must not depend on
+    // how the operator wrote it.
+    fs::canonicalize(&path).with_context(|| format!("couldn't resolve {}", path.display()))
+}
+
+fn lock(state_dir: &Path) -> anyhow::Result<File> {
+    let path = state_dir.join("daemon.lock");
+    let describe = || format!("couldn't lock {}", path.display());
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(describe)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => {
+            bail!("another daemon is already using {}", state_dir.display())
+        }
+        Err(TryLockError::Error(error)) => Err(error).with_context(describe),
+    }
+}
+
+async fn maintain(
+    manager: Manager<SandboxBackend>,
+    environments: EnvironmentBuilder,
+    keep_unused: Duration,
+) {
+    let mut expiry = interval(EXPIRY_INTERVAL);
+    let mut cleanup = interval(ENVIRONMENT_INTERVAL);
+    for timer in [&mut expiry, &mut cleanup] {
+        timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    }
+    loop {
+        tokio::select! {
+            _ = expiry.tick() => manager.expire(),
+            _ = cleanup.tick() => {
+                let environments = environments.clone();
+                let result = spawn_blocking(move || environments.remove_unused(keep_unused)).await;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "couldn't remove unused environments");
+                    }
+                    Err(error) => tracing::error!(%error, "removing unused environments failed"),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    fn unsupported(text: &str) -> String {
+        check_supported(&toml::from_str(text).unwrap())
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn settings_without_effect_are_refused() {
+        let error = unsupported("");
+        assert!(error.contains("limits.enforcement = \"none\""), "{error}");
+        let no_limits = "[limits]\nenforcement = \"none\"\n";
+        let error = unsupported(&format!("{no_limits}[network]\nmode = \"proxy\""));
+        assert!(error.contains("network.mode"), "{error}");
+        let error = unsupported(&format!(
+            "{no_limits}[mounts.a]\nsource = \"/a\"\ntarget = \"/b\""
+        ));
+        assert!(error.contains("mounts"), "{error}");
+        check_supported(&toml::from_str(no_limits).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn one_daemon_per_state_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let state_dir = open_state_dir(Some(&path)).unwrap();
+        let first = lock(&state_dir).unwrap();
+        let error = lock(&state_dir).unwrap_err().to_string();
+        assert!(error.contains("another daemon"), "{error}");
+        drop(first);
+        lock(&state_dir).unwrap();
+    }
+
+    #[test]
+    fn state_directories_have_one_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        create_private_directory(&real).unwrap();
+        symlink(&real, dir.path().join("link")).unwrap();
+        let direct = open_state_dir(Some(&real.join("state"))).unwrap();
+        let indirect = open_state_dir(Some(&dir.path().join("link/state/"))).unwrap();
+        assert_eq!(direct, indirect);
+    }
+}

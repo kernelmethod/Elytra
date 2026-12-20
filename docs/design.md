@@ -2,7 +2,7 @@
 
 Elytra is an MCP server that gives an LLM a shell inside a gVisor sandbox whose tools come from Nix. A background daemon creates and manages the sandboxes, and serves MCP over HTTP to clients that present a valid token.
 
-Status: draft. Steps 1 to 4 of the [implementation plan](#implementation-plan) are done. Behaviour marked *verified* was checked with a throwaway prototype; [Verification status](#verification-status) lists what was and wasn't.
+Status: draft. Steps 1 to 5 of the [implementation plan](#implementation-plan) are done. Behaviour marked *verified* was checked with a throwaway prototype; [Verification status](#verification-status) lists what was and wasn't.
 
 ## Goals
 
@@ -175,7 +175,7 @@ A nonzero exit code is a normal result, not a tool error. Tool errors mean Elytr
 
 ### `destroy_shell`
 
-Takes a `shell_id` and deletes the sandbox and its files. Destroying a shell twice succeeds. The description asks the LLM to call it when it's finished, because nothing else frees the shell promptly.
+Takes a `shell_id` and deletes the sandbox and its files. Destroying a shell twice succeeds, and so does destroying an unknown ID or another client's shell, which has no effect. The description asks the LLM to call it when it's finished, because nothing else frees the shell promptly.
 
 ### Errors
 
@@ -247,7 +247,7 @@ Hostile code can clear its environment to avoid step 3. It then keeps running, b
 
 ### Files on disk
 
-Sandboxes live in a temporary directory, created with mode `0700` and checked for ownership at startup:
+Sandboxes live in the state directory, by default `elytra-<uid>` in `$TMPDIR`. It is created with mode `0700`. The daemon refuses to start if the directory belongs to someone else or if other users can access it:
 
 ```
 <state-dir>/
@@ -255,10 +255,9 @@ Sandboxes live in a temporary directory, created with mode `0700` and checked fo
 ├── runsc/                  runsc --root
 ├── envs/<env-hash>/
 │   ├── root                GC root: symlink to the environment
-│   ├── paths               closure, one store path per line
+│   ├── paths               closure, one store path per line; its modification time is the last use
 │   └── view/               empty mount points, one per store path
 └── sandboxes/<shell-id>/
-    ├── meta.json
     ├── bundle/             config.json and rootfs/
     ├── runsc.log           errors from starting the sandbox
     ├── overlay/            backing storage for sandbox writes
@@ -356,7 +355,7 @@ Two consequences affect how these limits behave:
 
 The service needs `OOMPolicy=continue`. With systemd's `stop` policy, one sandbox running out of memory would stop the whole daemon.
 
-If the daemon can't use cgroups, it refuses to start. Setting `limits.enforcement = "none"` overrides this for development, and is logged as a warning and reported by `create_shell`.
+Until step 7 adds this, the daemon can't enforce these limits and refuses to start by default. After that, it refuses if it can't use cgroups. Setting `limits.enforcement = "none"` overrides this for development, and is logged as a warning and reported by `create_shell`.
 
 ### Lifecycle
 
@@ -366,9 +365,17 @@ creating ──► ready ◄──► running
     └──────────┴───────────┴──► destroying ──► gone
 ```
 
-A shell is destroyed on request, when it has been idle too long, when it reaches its maximum lifetime, when its client's token is revoked, when its sandbox dies, or when the daemon shuts down. Idle time counts from the end of the last call, so background processes don't keep a shell alive. Teardown is idempotent: kill the cgroup, run `runsc delete --force`, stop the proxy listener, then remove the sandbox directory and cgroup.
+A shell is destroyed on request, when it has been idle too long, when it reaches its maximum lifetime, when its client's token is revoked, when its sandbox dies, or when the daemon shuts down. Idle time counts from the end of the last call, so background processes don't keep a shell alive. A waiting or running call does, but not beyond the maximum lifetime.
 
-Sandboxes outlive a crashed daemon, so startup cleans up before accepting connections: take `daemon.lock`, then tear down every sandbox found in the state directory. Elytra doesn't try to adopt them.
+When a shell is being destroyed, its waiting and running calls fail at once, and it can't be found any more. It counts toward the limits until its sandbox is really gone. If teardown fails, the daemon keeps trying. Teardown is idempotent: kill the cgroup, run `runsc delete --force`, stop the proxy listener, then remove the sandbox directory and cgroup.
+
+Sandboxes outlive a crashed daemon, so startup cleans up before accepting connections:
+
+1. Take `daemon.lock`, which the kernel releases when a daemon dies.
+2. Kill every process with the argument `--root=<state-dir>/runsc`, which all of Elytra's `runsc` processes have. This comes first because a sandbox that was just starting may not be in `runsc`'s records yet, and could still appear there later.
+3. Tear down every sandbox found in the state directory or in `runsc`'s records. Names that aren't shell IDs are left alone, in case the operator chose a directory with other things in it.
+
+Elytra doesn't try to adopt leftover sandboxes.
 
 Deleting sandbox directories must not follow symlinks.
 
@@ -409,7 +416,7 @@ The base set is `bash`, `coreutils`, `findutils`, `gnugrep`, `gnused`, `gawk`, `
 4. Register `envs/<hash>/root` as a GC root. Without it, a garbage collection could delete tools from a running sandbox.
 5. Save the closure from `nix-store --query --requisites` and create the mount points.
 
-Simultaneous requests for the same environment share one build. Builds have a timeout and a concurrency limit. Environments unused by any shell are dropped after a configurable time.
+Simultaneous requests for the same environment share one build. Builds have a timeout and a concurrency limit. Environments that no shell has used for `keep_unused` are dropped, which lets the next garbage collection delete their packages. What an interrupted build left is dropped too.
 
 Operators can restrict requests to an allowlist of packages, or disable them.
 
@@ -445,11 +452,11 @@ Alternatives considered:
 
 ## Configuration
 
-A TOML file, with unknown keys rejected:
+A TOML file, with unknown keys rejected. The daemon also refuses settings for features that aren't implemented yet, instead of ignoring them:
 
 ```toml
 [daemon]
-# state_dir = "..."         default: a private directory under $TMPDIR
+# state_dir = "..."         default: elytra-<uid> in $TMPDIR
 
 [http]
 listen = "127.0.0.1:7357"   # loopback addresses only
@@ -480,6 +487,7 @@ max_timeout = "10m"
 policy = "any"              # or "allowlist" or "none"
 extra = ["git", "python3"]
 allow = []
+keep_unused = "7d"          # how long to keep an environment that no shell uses
 
 [network]
 mode = "none"               # or "proxy"
@@ -645,6 +653,7 @@ Checked with a prototype using a recent nixpkgs `gvisor` package. Step reference
 | Downloads allowed but builds refused when realising output paths | Verified, by an integration test |
 | Allowlist proxy over a Unix socket with `--network=none` | Verified with a minimal proxy |
 | `rmcp` builds with the nixpkgs Rust toolchain | Verified |
+| Leftover sandboxes of a killed daemon are removed, including ones that were still starting | Verified, by integration tests |
 | Memory and task limits through a delegated cgroup | Verified in a NixOS VM; exceeding either one kills the sandbox |
 | `cgroup.kill` stops a running sandbox, and `runsc delete` then succeeds | Verified |
 | CPU limits | Untested (step 7) |

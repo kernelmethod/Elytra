@@ -52,17 +52,23 @@ impl Runsc {
         Self { root, platform }
     }
 
+    /// The option that says where runsc keeps its state. Every process of every
+    /// sandbox that runs code outside gVisor has it as an argument.
+    pub(super) fn root_option(&self) -> OsString {
+        let mut option = OsString::from("--root=");
+        option.push(&self.root);
+        option
+    }
+
     /// The program and the options that every invocation uses.
     fn base(&self) -> Vec<OsString> {
-        let mut root = OsString::from("--root=");
-        root.push(&self.root);
         let platform = match self.platform {
             Platform::Systrap => "--platform=systrap",
             Platform::Kvm => "--platform=kvm",
         };
         vec![
             RUNSC.into(),
-            root,
+            self.root_option(),
             "--rootless".into(),
             // Elytra manages cgroups, so runsc must not move the sandbox.
             "--ignore-cgroups".into(),

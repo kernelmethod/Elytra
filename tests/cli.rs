@@ -53,15 +53,16 @@ fn missing_default_config_is_fine() {
         .env("XDG_CONFIG_HOME", dir.path())
         .output()
         .unwrap();
+    // The defaults ask for limits, which the daemon can't enforce yet.
+    assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("isn't implemented yet"), "{stderr}");
+    assert!(stderr.contains("limits.enforcement"), "{stderr}");
 }
 
 #[test]
 fn every_subcommand_parses() {
     for args in [
-        &["daemon"][..],
-        &["doctor"],
+        &["doctor"][..],
         &["token", "create", "laptop"],
         &["token", "list"],
         &["token", "revoke", "laptop"],

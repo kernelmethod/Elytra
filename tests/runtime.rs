@@ -8,6 +8,7 @@ use std::{
     fs,
     net::TcpListener,
     path::{Path, PathBuf},
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -374,4 +375,49 @@ async fn abandoned_starts_are_cleaned_up() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert_eq!(fixture.runtime.list().await.unwrap(), []);
+}
+
+/// A daemon can be killed while `runsc run` hasn't recorded its sandbox yet.
+#[tokio::test]
+async fn leftovers_include_unfinished_starts() {
+    let Some(fixture) = Fixture::new(&[]).await else {
+        return;
+    };
+    let state = fixture.state.path();
+    let finished = fixture.start().await;
+
+    // This launcher never gets anywhere. Another process writes it, because a
+    // file can't be run while this one might still have it open.
+    let launcher = state.join("stuck-launcher");
+    let script = "printf '#!%s\\nkill -STOP $$\\n' \"$1\" > \"$2\" && chmod +x \"$2\"";
+    let status = Command::new("sh")
+        .args(["-c", script, "sh"])
+        .arg(fixture.environment.path.join("bin/bash"))
+        .arg(&launcher)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let stuck = runtime(state, launcher.to_str().unwrap());
+    let unfinished = SandboxId::random();
+    let clean_up = async {
+        let mentions = |pid: &u32| {
+            fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|args| String::from_utf8_lossy(&args).contains(unfinished.as_str()))
+        };
+        while !host_processes(state, None).iter().any(mentions) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        fs::create_dir(state.join("sandboxes/unrelated")).unwrap();
+        fixture.runtime.destroy_leftovers().await.unwrap();
+        assert_eq!(host_processes(state, None), BTreeSet::new());
+    };
+    let (result, ()) = tokio::join!(stuck.start(&unfinished, &fixture.environment), clean_up);
+    assert!(result.is_err());
+
+    assert_eq!(fixture.runtime.list().await.unwrap(), []);
+    let sandboxes = state.join("sandboxes");
+    assert!(!sandboxes.join(finished.as_str()).exists());
+    assert!(!sandboxes.join(unfinished.as_str()).exists());
+    // Only what is certainly a sandbox gets deleted.
+    fs::remove_dir(sandboxes.join("unrelated")).unwrap();
 }

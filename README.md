@@ -2,7 +2,7 @@
 
 Nix + gVisor-mediated sandbox MCP server.
 
-Status: early development. The server doesn't run yet; see the [design](docs/design.md) for the plan.
+Status: early development. The daemon can manage sandboxes but doesn't accept connections yet; see the [design](docs/design.md) for the plan.
 
 ## Development
 

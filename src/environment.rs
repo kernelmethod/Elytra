@@ -16,8 +16,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Output, Stdio},
     str::FromStr,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::Duration,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    time::{Duration, SystemTime},
 };
 
 use serde::Deserialize;
@@ -224,10 +224,37 @@ struct Inner {
     packages: Packages,
     limits: BuildLimits,
     slots: Semaphore,
-    /// Environments being prepared, by ID. A request for one of these waits for
-    /// the existing work instead of repeating it.
-    pending: Mutex<HashMap<String, watch::Receiver<Option<BuildResult>>>>,
+    state: Mutex<State>,
 }
+
+/// What is going on with each environment, by ID.
+#[derive(Default)]
+struct State {
+    /// Environments being prepared. A request for one of these waits for the
+    /// existing work instead of repeating it.
+    pending: HashMap<String, watch::Receiver<Option<BuildResult>>>,
+    /// Environments that were provided. The ones that still exist are in use.
+    provided: HashMap<String, Weak<Environment>>,
+}
+
+impl State {
+    /// Records that an environment is in use. Every user gets the same copy, so
+    /// that the last one can be recognised.
+    fn share(&mut self, environment: Environment) -> Arc<Environment> {
+        let entry = self.provided.entry(environment.id.clone()).or_default();
+        if let Some(existing) = entry.upgrade()
+            && *existing == environment
+        {
+            return existing;
+        }
+        let environment = Arc::new(environment);
+        *entry = Arc::downgrade(&environment);
+        environment
+    }
+}
+
+/// Starts the name of an environment that is being removed.
+const REMOVING: &str = "removing-";
 
 /// Removes an entry from `pending`, even if preparing the environment panics.
 struct Pending {
@@ -237,7 +264,7 @@ struct Pending {
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        self.inner.pending().remove(&self.id);
+        self.inner.state().pending.remove(&self.id);
     }
 }
 
@@ -251,7 +278,7 @@ impl EnvironmentBuilder {
             packages,
             slots: Semaphore::new(limits.concurrency),
             limits,
-            pending: Mutex::default(),
+            state: Mutex::default(),
         })))
     }
 
@@ -265,20 +292,23 @@ impl EnvironmentBuilder {
         let id = environment_id(&names);
 
         let mut result = {
-            let mut pending = self.0.pending();
-            if let Some(result) = pending.get(&id) {
+            let mut state = self.0.state();
+            if let Some(result) = state.pending.get(&id) {
                 result.clone()
             } else {
                 let (sender, receiver) = watch::channel(None);
-                pending.insert(id.clone(), receiver.clone());
+                state.pending.insert(id.clone(), receiver.clone());
                 let entry = Pending {
                     inner: Arc::clone(&self.0),
                     id,
                 };
                 tokio::spawn(async move {
                     let result = entry.inner.provide(&entry.id, &names).await;
+                    // This comes before the end of `entry`, so that there is no
+                    // moment when the environment looks unused.
+                    let result = result.map(|environment| entry.inner.state().share(environment));
                     drop(entry);
-                    let _ = sender.send(Some(result.map(Arc::new).map_err(Arc::new)));
+                    let _ = sender.send(Some(result.map_err(Arc::new)));
                 });
                 receiver
             }
@@ -288,11 +318,58 @@ impl EnvironmentBuilder {
             Err(_) => Err(Arc::new(EnvironmentError::Interrupted)),
         }
     }
+
+    /// Removes the environments that nobody has used for this long, as well as
+    /// what interrupted builds left behind. Their store paths stay until the next
+    /// garbage collection.
+    ///
+    /// An environment is in use as long as a copy of the `Arc` from `get` exists.
+    /// When it was last used is only known as exactly as this is called often.
+    pub fn remove_unused(&self, keep: Duration) -> io::Result<()> {
+        let entries = match fs::read_dir(&self.0.directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            // Leave anything alone that can't be from here.
+            let Ok(name) = entry?.file_name().into_string() else {
+                continue;
+            };
+            let id = name.strip_prefix(REMOVING).unwrap_or(&name);
+            if !is_environment_id(id) {
+                continue;
+            }
+            let doomed = self.0.directory.join(format!("{REMOVING}{id}"));
+            if *name == *id {
+                let mut state = self.0.state();
+                if state.pending.contains_key(id) {
+                    continue;
+                }
+                let directory = self.0.directory.join(id);
+                if state.provided.get(id).is_some_and(|e| e.strong_count() > 0) {
+                    mark_used(&directory)?;
+                    continue;
+                }
+                if last_used(&directory)?.is_some_and(|elapsed| elapsed <= keep) {
+                    continue;
+                }
+                // The rest can take a while, so requests don't wait for it. They
+                // will build the environment again.
+                remove_directory(&doomed)?;
+                fs::rename(&directory, &doomed)?;
+                state.provided.remove(id);
+                tracing::info!(id, "removing unused environment");
+            }
+            remove_directory(&doomed)?;
+        }
+        Ok(())
+    }
 }
 
 impl Inner {
-    fn pending(&self) -> MutexGuard<'_, HashMap<String, watch::Receiver<Option<BuildResult>>>> {
-        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Applies the operator's policy, then returns the full, sorted set of names.
@@ -335,6 +412,7 @@ impl Inner {
     ) -> Result<Environment, EnvironmentError> {
         let directory = self.directory.join(id);
         if let Some(environment) = load(id, &directory)? {
+            mark_used(&directory)?;
             return Ok(environment);
         }
 
@@ -383,6 +461,29 @@ fn environment_id(names: &BTreeSet<PackageName>) -> String {
         .take(16)
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+fn is_environment_id(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Records that an environment is being used now. The time is kept in a file, to
+/// outlast the daemon.
+fn mark_used(directory: &Path) -> io::Result<()> {
+    fs::File::options()
+        .append(true)
+        .open(directory.join("paths"))?
+        .set_modified(SystemTime::now())
+}
+
+/// Returns how long ago an environment was used, or `None` if it isn't finished.
+fn last_used(directory: &Path) -> io::Result<Option<Duration>> {
+    match fs::metadata(directory.join("paths")) {
+        // The clock may have been set back.
+        Ok(metadata) => Ok(Some(metadata.modified()?.elapsed().unwrap_or_default())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Reads a finished environment. Returns `None` if there isn't one, or if its
@@ -747,6 +848,7 @@ mod tests {
             policy: PackagePolicy::Allowlist,
             extra: names(&["git"]),
             allow: names(&["jq"]),
+            ..Packages::default()
         };
         let allowlist = inner(packages.clone());
         assert!(allowlist.select(&names(&["jq", "git", "bash"])).is_ok());
@@ -810,6 +912,76 @@ hint: this may be caused by two different versions of the same package";
         fs::remove_file(&root).unwrap();
         symlink(dir.path().join("missing"), &root).unwrap();
         assert_eq!(load("id", dir.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn unused_environments_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let builder =
+            EnvironmentBuilder::new(dir.path(), Packages::default(), BuildLimits::default())
+                .unwrap();
+        let create = |character: &str, age: u64| {
+            let id = character.repeat(32);
+            let directory = dir.path().join(&id);
+            fs::create_dir(&directory).unwrap();
+            symlink("/", directory.join("root")).unwrap();
+            fs::write(directory.join("paths"), "/a\n").unwrap();
+            let file = fs::File::options()
+                .append(true)
+                .open(directory.join("paths"))
+                .unwrap();
+            let used = SystemTime::now() - Duration::from_secs(age);
+            file.set_modified(used).unwrap();
+            id
+        };
+        let recent = create("a", 50);
+        let old = create("b", 200);
+        let in_use = create("c", 200);
+        let pending = create("d", 200);
+        let environment = load(&in_use, &dir.path().join(&in_use)).unwrap().unwrap();
+        let environment = builder.0.state().share(environment);
+        let (_sender, receiver) = watch::channel(None);
+        builder.0.state().pending.insert(pending.clone(), receiver);
+        // An interrupted build and an interrupted removal.
+        fs::create_dir_all(dir.path().join("e".repeat(32)).join("downloads")).unwrap();
+        fs::create_dir(dir.path().join(format!("{REMOVING}{}", "f".repeat(32)))).unwrap();
+        // Something else entirely.
+        fs::create_dir(dir.path().join("precious")).unwrap();
+
+        let keep = Duration::from_secs(100);
+        let entries = || {
+            let mut names: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        builder.remove_unused(keep).unwrap();
+        assert_eq!(entries(), [&*recent, &in_use, &pending, "precious"]);
+        assert!(!dir.path().join(old).exists());
+
+        // The time counts from the last use, not from the first.
+        drop(environment);
+        builder.remove_unused(keep).unwrap();
+        assert!(dir.path().join(&in_use).exists());
+        builder.remove_unused(Duration::ZERO).unwrap();
+        assert_eq!(entries(), [&*pending, "precious"]);
+    }
+
+    #[test]
+    fn users_share_one_copy() {
+        let environment = Environment {
+            id: "id".into(),
+            path: "/a".into(),
+            closure: Vec::new(),
+            view: "/view".into(),
+        };
+        let mut state = State::default();
+        let first = state.share(environment.clone());
+        assert!(Arc::ptr_eq(&first, &state.share(environment.clone())));
+        drop(first);
+        assert_eq!(*state.share(environment.clone()), environment);
     }
 
     #[test]

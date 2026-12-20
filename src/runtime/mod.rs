@@ -3,11 +3,14 @@
 mod bundle;
 pub mod launch;
 mod output;
+mod processes;
 mod runsc;
 mod shell;
 
 use std::{
-    fmt, io,
+    borrow::Borrow,
+    collections::BTreeSet,
+    fmt, fs, io,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -32,7 +35,7 @@ pub use shell::{CommandResult, Ending, MAX_COMMAND, ShellCommand};
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Names a sandbox and its directory. IDs can't be guessed.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SandboxId(String);
 
 impl SandboxId {
@@ -41,6 +44,22 @@ impl SandboxId {
     }
 
     pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Recognises the IDs that `random` creates.
+    fn parse(name: &str) -> Option<Self> {
+        let valid = name.len() == 32
+            && name
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        valid.then(|| Self(name.into()))
+    }
+}
+
+/// Lets a map be searched for an ID that a client sent.
+impl Borrow<str> for SandboxId {
+    fn borrow(&self) -> &str {
         &self.0
     }
 }
@@ -192,6 +211,34 @@ impl Runtime {
         remove_directory(&self.0.directory(id))?;
         Ok(())
     }
+
+    /// Destroys every sandbox in the state directory. They are from a daemon that
+    /// didn't shut down properly, so nothing else may be using the directory.
+    pub async fn destroy_leftovers(&self) -> Result<(), RuntimeError> {
+        // A sandbox that was just being started may not be in runsc's records
+        // yet, and could still appear there later. So the processes come first.
+        processes::kill_by_argument(&self.0.runsc.root_option()).await?;
+
+        let mut ids = BTreeSet::new();
+        for entry in fs::read_dir(&self.0.sandboxes)? {
+            let name = entry?.file_name();
+            match name.to_str().and_then(SandboxId::parse) {
+                Some(id) => _ = ids.insert(id),
+                None => tracing::warn!(?name, "ignoring an unknown file among the sandboxes"),
+            }
+        }
+        let records = self.list().await?;
+        ids.extend(
+            records
+                .iter()
+                .filter_map(|sandbox| SandboxId::parse(&sandbox.id)),
+        );
+        for id in &ids {
+            tracing::info!(%id, "destroying a leftover sandbox");
+            self.destroy(id).await?;
+        }
+        Ok(())
+    }
 }
 
 impl Inner {
@@ -243,7 +290,7 @@ impl Inner {
 
 /// Returns runsc's log, or nothing if it never got as far as writing one.
 fn read_log(path: &Path) -> String {
-    std::fs::read(path)
+    fs::read(path)
         .map(|log| String::from_utf8_lossy(&log).into_owned())
         .unwrap_or_default()
 }
@@ -258,6 +305,11 @@ mod tests {
         assert_eq!(id.as_str().len(), 32);
         assert!(id.as_str().bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_ne!(id, SandboxId::random());
+
+        assert_eq!(SandboxId::parse(id.as_str()), Some(id));
+        for name in ["", "..", "0123", &"g".repeat(32), &"A".repeat(32)] {
+            assert_eq!(SandboxId::parse(name), None, "{name}");
+        }
     }
 
     #[test]

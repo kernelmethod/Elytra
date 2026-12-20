@@ -37,7 +37,7 @@ impl Fixture {
     }
 
     pub async fn in_directory(state: TempDir, packages: &[&str]) -> Option<Self> {
-        if !has_nix_store() || !has_user_namespaces() {
+        if !can_run_sandboxes() {
             return None;
         }
         let environment = EnvironmentBuilder::new(
@@ -126,6 +126,10 @@ pub fn runtime(state: &Path, launcher: &str) -> Runtime {
         disk: DISK,
     })
     .unwrap()
+}
+
+pub fn can_run_sandboxes() -> bool {
+    has_nix_store() && has_user_namespaces()
 }
 
 /// Some systems allow the namespace but not mounting in it, so this mounts

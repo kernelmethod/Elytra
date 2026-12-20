@@ -2,7 +2,7 @@ use std::{env, ffi::OsString, io, path::PathBuf, process::ExitCode};
 
 use anyhow::{Context, bail};
 use clap::{Parser, Subcommand};
-use elytra::{config::Config, runtime::launch};
+use elytra::{config::Config, daemon, runtime::launch};
 use tracing_subscriber::{EnvFilter, filter::LevelFilter};
 
 #[derive(Parser)]
@@ -75,9 +75,9 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         match launch::launch(view, command)? {}
     }
 
-    let _config = load_config(cli.config)?;
+    let config = load_config(cli.config)?;
     let name = match cli.command {
-        Command::Daemon => "daemon",
+        Command::Daemon => return run_daemon(&config),
         Command::Token(TokenCommand::Create { .. }) => "token create",
         Command::Token(TokenCommand::List) => "token list",
         Command::Token(TokenCommand::Revoke { .. }) => "token revoke",
@@ -85,6 +85,13 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Launch { .. } => unreachable!("handled above"),
     };
     bail!("`elytra {name}` isn't implemented yet");
+}
+
+fn run_daemon(config: &Config) -> anyhow::Result<()> {
+    let launcher = env::current_exe().context("couldn't find this program's own path")?;
+    tokio::runtime::Runtime::new()
+        .context("couldn't start the async runtime")?
+        .block_on(daemon::run(config, launcher))
 }
 
 /// A missing file is an error only if the user asked for that file.
