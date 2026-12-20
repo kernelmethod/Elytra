@@ -22,4 +22,5 @@ mod files;
 pub mod http;
 pub mod manager;
 pub mod mcp;
+pub mod proxy;
 pub mod runtime;

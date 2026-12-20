@@ -10,20 +10,24 @@ mod shell;
 
 use std::{
     borrow::Borrow,
-    collections::BTreeSet,
-    fmt, fs, io,
+    collections::{BTreeSet, HashMap},
+    fmt,
+    fs::{self, File},
+    io,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
-use tokio::{process::Command, sync::oneshot};
+use tokio::{net::UnixListener, process::Command, sync::oneshot, task::JoinHandle};
 
 use crate::{
     config::{ByteSize, Platform},
     environment::Environment,
     files::{create_private_directory, remove_directory},
+    proxy::Proxy,
 };
 
 use cgroup::{Cgroups, Limit};
@@ -95,6 +99,9 @@ pub struct RuntimeOptions {
     pub disk: ByteSize,
     /// Limits everything else, if set.
     pub cgroups: Option<Cgroups>,
+    /// Gives sandboxes HTTPS to allowlisted hosts, if set. Otherwise they have
+    /// no network.
+    pub proxy: Option<Proxy>,
 }
 
 /// Why an operation on a sandbox failed.
@@ -136,6 +143,9 @@ struct Inner {
     disk: ByteSize,
     runsc: Runsc,
     cgroups: Option<Cgroups>,
+    proxy: Option<Proxy>,
+    /// Serves each sandbox's proxy socket, along with its tunnels.
+    proxy_tasks: Mutex<HashMap<SandboxId, JoinHandle<()>>>,
 }
 
 impl Runtime {
@@ -164,8 +174,10 @@ impl Runtime {
             sandboxes,
             launcher: options.launcher,
             disk: options.disk,
-            runsc: Runsc::new(runsc_root, options.platform),
+            runsc: Runsc::new(runsc_root, options.platform, options.proxy.is_some()),
             cgroups: options.cgroups,
+            proxy: options.proxy,
+            proxy_tasks: Mutex::default(),
         })))
     }
 
@@ -228,6 +240,9 @@ impl Runtime {
     /// This works in any state, including when the sandbox is already gone. If
     /// it fails, it can be tried again.
     pub async fn destroy(&self, id: &SandboxId) -> Result<(), RuntimeError> {
+        if let Some(task) = self.0.proxy_tasks().remove(id) {
+            task.abort();
+        }
         // This works even if runsc doesn't respond.
         if let Some(cgroups) = &self.0.cgroups {
             cgroups.destroy(id).await?;
@@ -274,6 +289,28 @@ impl Inner {
         self.sandboxes.join(id.as_str())
     }
 
+    fn proxy_tasks(&self) -> std::sync::MutexGuard<'_, HashMap<SandboxId, JoinHandle<()>>> {
+        self.proxy_tasks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Opens the sandbox's socket to the proxy, in a directory of its own, and
+    /// returns the directory.
+    fn open_proxy(&self, id: &SandboxId, proxy: &Proxy) -> io::Result<PathBuf> {
+        let directory = self.directory(id).join("proxy");
+        create_private_directory(&directory)?;
+        // A socket's path can only be about 100 bytes long, and the state
+        // directory's may be longer, so the socket is bound through a
+        // descriptor of its directory.
+        let handle = File::open(&directory)?;
+        let path = format!("/proc/self/fd/{}/socket", handle.as_raw_fd());
+        let listener = UnixListener::bind(path)?;
+        let task = proxy.serve(listener, id.to_string());
+        self.proxy_tasks().insert(id.clone(), task);
+        Ok(directory)
+    }
+
     async fn start(
         &self,
         id: &SandboxId,
@@ -287,7 +324,11 @@ impl Inner {
         let overlay = directory.join("overlay");
         let log = directory.join("runsc.log");
         create_private_directory(&overlay)?;
-        bundle::create(&bundle, environment, mounts)?;
+        let proxy = match &self.proxy {
+            Some(proxy) => Some(self.open_proxy(id, proxy)?),
+            None => None,
+        };
+        bundle::create(&bundle, environment, mounts, proxy.as_deref())?;
 
         let mut command = Command::new(&self.launcher);
         command.arg("__launch");
@@ -357,6 +398,7 @@ mod tests {
                 platform: Platform::Systrap,
                 disk: ByteSize::mib(1),
                 cgroups: None,
+                proxy: None,
             });
             assert!(result.is_err(), "{state_dir}");
         }

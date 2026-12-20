@@ -230,6 +230,17 @@ pub fn config_directory() -> anyhow::Result<PathBuf> {
 }
 
 impl Config {
+    /// The packages in every shell besides the base set: the operator's, and
+    /// what Elytra itself needs in a sandbox.
+    pub fn extra_packages(&self) -> Vec<PackageName> {
+        let mut extra = self.packages.extra.clone();
+        if self.network.mode == NetworkMode::Proxy {
+            // The forwarder to the proxy.
+            extra.push(PackageName::from_static("socat"));
+        }
+        extra
+    }
+
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_owned(),
@@ -316,6 +327,25 @@ impl Config {
             self.network.mode == NetworkMode::None || self.mounts.is_empty(),
             "network.mode = \"proxy\" can't be combined with mounts",
         )?;
+        match self.network.mode {
+            NetworkMode::None => ensure(
+                self.network.allow_hosts.is_empty(),
+                "network.allow_hosts only works with network.mode = \"proxy\"",
+            )?,
+            NetworkMode::Proxy => ensure(
+                !self.network.allow_hosts.is_empty(),
+                "network.mode = \"proxy\" needs at least one host in network.allow_hosts",
+            )?,
+        }
+        for host in &self.network.allow_hosts {
+            ensure(
+                crate::proxy::is_host_name(host, true),
+                &format!(
+                    "network.allow_hosts: `{host}` must be a host name, such as \"example.com\", \
+                     or \"*.example.com\" for the names under it; addresses aren't allowed"
+                ),
+            )?;
+        }
         for (name, mount) in &self.mounts {
             ensure(
                 is_mount_name(name),
@@ -601,6 +631,27 @@ mod tests {
     #[test]
     fn rejects_an_allowlist_that_would_be_ignored() {
         assert_rejected("[packages]\nallow = [\"jq\"]", "packages.policy");
+        assert_rejected("[network]\nallow_hosts = [\"a.example\"]", "network.mode");
+    }
+
+    #[test]
+    fn checks_the_hosts_for_the_proxy() {
+        assert_rejected("[network]\nmode = \"proxy\"", "needs at least one host");
+        for host in [
+            "1.2.3.4",
+            "[::1]",
+            "https://a.example",
+            "a.example:443",
+            "*",
+            "a.*.example",
+        ] {
+            assert_rejected(
+                &format!("[network]\nmode = \"proxy\"\nallow_hosts = [\"{host}\"]"),
+                "must be a host name",
+            );
+        }
+        load("[network]\nmode = \"proxy\"\nallow_hosts = [\"a.example\", \"*.b.example\"]")
+            .unwrap();
     }
 
     #[test]

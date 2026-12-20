@@ -18,11 +18,12 @@ use tokio::{
 
 use crate::{
     auth::TokenFile,
-    config::{Config, Enforcement, NetworkMode},
+    config::{Config, Enforcement, NetworkMode, Packages},
     environment::{BuildLimits, EnvironmentBuilder},
     files::{check_private_directory, create_private_directory},
     http::{self, Server, ServerLimits},
     manager::{Manager, SandboxBackend},
+    proxy::Proxy,
     runtime::{
         Runtime, RuntimeOptions,
         cgroup::{self, Cgroups},
@@ -71,6 +72,10 @@ impl Daemon {
             platform: config.sandbox.platform,
             disk: config.limits.disk,
             cgroups,
+            proxy: match config.network.mode {
+                NetworkMode::None => None,
+                NetworkMode::Proxy => Some(Proxy::new(&config.network.allow_hosts)),
+            },
         })
         .context("couldn't prepare the state directory")?;
         runtime
@@ -78,12 +83,13 @@ impl Daemon {
             .await
             .context("couldn't clean up after an earlier daemon")?;
 
-        let environments = EnvironmentBuilder::new(
-            &state_dir.join("envs"),
-            config.packages.clone(),
-            BuildLimits::default(),
-        )
-        .context("couldn't prepare the state directory")?;
+        let packages = Packages {
+            extra: config.extra_packages(),
+            ..config.packages.clone()
+        };
+        let environments =
+            EnvironmentBuilder::new(&state_dir.join("envs"), packages, BuildLimits::default())
+                .context("couldn't prepare the state directory")?;
         let backend = SandboxBackend {
             environments: environments.clone(),
             runtime,
@@ -184,9 +190,6 @@ fn check_supported(config: &Config) -> anyhow::Result<()> {
              and process IDs; don't run untrusted code"
         ),
     }
-    if config.network.mode != NetworkMode::None {
-        bail!("network.mode = \"proxy\" isn't implemented yet");
-    }
     for (name, mount) in &config.mounts {
         let source = mount.source.display();
         let metadata = fs::metadata(&mount.source)
@@ -278,8 +281,6 @@ mod tests {
     #[test]
     fn settings_without_effect_are_refused() {
         let no_limits = "[limits]\nenforcement = \"none\"\n";
-        let error = unsupported(&format!("{no_limits}[network]\nmode = \"proxy\""));
-        assert!(error.contains("network.mode"), "{error}");
         let error = unsupported(&format!(
             "{no_limits}[mounts.a]\nsource = \"/nonexistent\"\ntarget = \"/b\""
         ));

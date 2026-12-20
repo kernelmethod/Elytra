@@ -262,6 +262,102 @@ async fn sandboxes_reach_neither_the_daemon_nor_its_environment() {
 }
 
 #[tokio::test]
+async fn the_proxy_reaches_only_allowed_hosts() {
+    let Some(setup) = Setup::new(
+        "[network]\nmode = \"proxy\"\nallow_hosts = [\"localhost\", \"example.com\", \"*.example.org\"]",
+    ) else {
+        return;
+    };
+    let token = setup.token("laptop");
+    let daemon = setup.spawn();
+    let port = daemon
+        .url
+        .split(':')
+        .nth(2)
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap();
+    let client = connect(&daemon.url, &token, &ProtocolVersion::V_2026_07_28).await;
+    let created = call(&client, "create_shell", json!({ "packages": ["curl"] })).await;
+    assert_eq!(created["network"], "proxy");
+    assert_eq!(
+        created["allowed_hosts"],
+        json!(["localhost", "example.com", "*.example.org"])
+    );
+    let shell = created["shell_id"].as_str().unwrap().to_owned();
+
+    let result = run(&client, &shell, "echo $HTTPS_PROXY; ls /sys/class/net 2> /dev/null || tail -n +3 /proc/net/dev | cut -d: -f1").await;
+    let stdout = result["stdout"].as_str().unwrap();
+    assert!(stdout.starts_with("http://127.0.0.1:3128\n"), "{result}");
+    assert_eq!(
+        stdout.lines().skip(1).map(str::trim).collect::<Vec<_>>(),
+        ["lo"],
+        "{result}"
+    );
+
+    // What the proxy refuses, and why.
+    for (url, refusal) in [
+        // Allowed, but a loopback address.
+        ("https://localhost/".to_owned(), "403"),
+        ("https://other.example.net/".to_owned(), "403"),
+        // Wildcards don't cover the name itself.
+        ("https://example.org/".to_owned(), "403"),
+        ("https://example.com:8443/".to_owned(), "403"),
+        (format!("https://127.0.0.1:{port}/"), "403"),
+        ("https://[::1]/".to_owned(), "403"),
+    ] {
+        let result = run(
+            &client,
+            &shell,
+            &format!("curl -sS --noproxy '' --max-time 20 -o /dev/null {url}"),
+        )
+        .await;
+        assert_ne!(result["exit_code"], 0, "{url}: {result}");
+        let stderr = result["stderr"].as_str().unwrap();
+        assert!(
+            stderr.contains(&format!("response {refusal}")),
+            "{url}: {result}"
+        );
+    }
+    let plain = "curl -sS --max-time 20 -o /dev/null -w '%{http_code}' http://example.com/";
+    assert_eq!(run(&client, &shell, plain).await["stdout"], "405");
+
+    // Nothing gets past the proxy, including to the daemon.
+    for script in [
+        format!("echo > /dev/tcp/127.0.0.1/{port}"),
+        "curl -sS --noproxy '*' --max-time 10 https://example.com/".to_owned(),
+    ] {
+        let result = run(&client, &shell, &format!("timeout 15 bash -c {script:?}")).await;
+        assert_ne!(result["exit_code"], 0, "{script}: {result}");
+    }
+
+    if std::env::var_os("ELYTRA_TEST_INTERNET").is_some() {
+        let result = run(
+            &client,
+            &shell,
+            "curl -sS --max-time 30 https://example.com/",
+        )
+        .await;
+        assert!(
+            result["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("Example Domain"),
+            "{result}"
+        );
+    } else {
+        eprintln!("set ELYTRA_TEST_INTERNET to also reach an allowed host on the internet");
+    }
+
+    call(&client, "destroy_shell", json!({ "shell_id": shell })).await;
+    client.cancel().await.unwrap();
+    setup.assert_no_sandboxes();
+    let log = daemon.log.lock().unwrap().clone();
+    assert!(log.contains("refused a proxy request"), "{log}");
+}
+
+#[tokio::test]
 async fn disconnecting_cancels_the_command() {
     let Some(setup) = Setup::new("") else {
         return;

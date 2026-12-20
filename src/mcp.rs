@@ -57,6 +57,7 @@ struct Settings {
     /// The packages in every shell.
     packages: BTreeSet<String>,
     network: &'static str,
+    allowed_hosts: Vec<String>,
     limits: LimitsInfo,
     idle_timeout: Duration,
     max_lifetime: Duration,
@@ -87,6 +88,7 @@ struct CreatedShell {
     workdir: &'static str,
     packages: BTreeSet<String>,
     network: &'static str,
+    allowed_hosts: Vec<String>,
     limits: LimitsInfo,
     idle_timeout: String,
     max_lifetime: String,
@@ -195,15 +197,17 @@ impl From<ManagerError> for ToolError {
 impl<B: Backend> Handler<B> {
     pub fn new(manager: Manager<B>, config: &Config) -> Self {
         let limits = &config.limits;
+        let extra = config.extra_packages();
         let packages = BASE_PACKAGES
             .into_iter()
-            .chain(config.packages.extra.iter().map(PackageName::as_str));
+            .chain(extra.iter().map(PackageName::as_str));
         let settings = Settings {
             packages: packages.map(Into::into).collect(),
             network: match config.network.mode {
                 NetworkMode::None => "none",
                 NetworkMode::Proxy => "proxy",
             },
+            allowed_hosts: config.network.allow_hosts.clone(),
             limits: LimitsInfo {
                 enforced: limits.enforcement == Enforcement::Required,
                 memory_bytes: limits.memory.bytes(),
@@ -273,6 +277,7 @@ impl<B: Backend> Handler<B> {
             workdir: WORKDIR,
             packages: all,
             network: settings.network,
+            allowed_hosts: settings.allowed_hosts.clone(),
             limits: settings.limits.clone(),
             idle_timeout: humantime::format_duration(settings.idle_timeout).to_string(),
             max_lifetime: humantime::format_duration(settings.max_lifetime).to_string(),
@@ -497,8 +502,10 @@ fn tools(mounts: &BTreeMap<String, HostMount>) -> Vec<Tool> {
             "Create a Linux shell in a new sandbox and return its `shell_id`, which the other \
              tools need. Request every package you may need now, because packages can't be added \
              later; for more, create another shell. Common command-line tools are always there. \
-             The result lists the shell's packages, limits and network access. A shell is \
-             deleted, along with its files, when it hasn't been used for `idle_timeout`.",
+             The result lists the shell's packages, limits and network access. If `network` is \
+             \"proxy\", HTTPS to `allowed_hosts` works through the proxy that $HTTPS_PROXY \
+             names, and nothing else is reachable; if it is \"none\", there is no network. A \
+             shell is deleted, along with its files, when it hasn't been used for `idle_timeout`.",
             ToolAnnotations::new().read_only(false).destructive(false),
             create_inputs,
             &[],
@@ -506,7 +513,13 @@ fn tools(mounts: &BTreeMap<String, HostMount>) -> Vec<Tool> {
                 "shell_id": string(),
                 "workdir": string(),
                 "packages": { "type": "array", "items": string() },
-                "network": string(),
+                "network": { "enum": ["none", "proxy"] },
+                "allowed_hosts": {
+                    "type": "array",
+                    "items": string(),
+                    "description": "Hosts reachable with HTTPS through the proxy; \
+                                    `*.example.com` stands for the names under example.com",
+                },
                 "limits": {
                     "type": "object",
                     "properties": {
@@ -659,6 +672,7 @@ mod tests {
             workdir: "",
             packages: BTreeSet::new(),
             network: "",
+            allowed_hosts: Vec::new(),
             limits,
             idle_timeout: String::new(),
             max_lifetime: String::new(),

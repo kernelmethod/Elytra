@@ -2,7 +2,7 @@
 
 Elytra is an MCP server that gives an LLM a shell in a [gVisor](https://gvisor.dev) sandbox, with tools from a pinned nixpkgs. It runs as a daemon on your machine, and serves MCP over HTTP to clients that present a token.
 
-- **Isolated.** Commands run under gVisor's kernel, see only the Nix store paths of the packages they asked for, read-only, and have no network.
+- **Isolated.** Commands run under gVisor's kernel, see only the Nix store paths of the packages they asked for, read-only, and have no network, or only HTTPS to hosts the operator allows.
 - **Limited.** Each sandbox gets its own cgroup with limits on memory, CPU and processes, a size-capped disk, and time and output limits on every command.
 - **Like a shell.** Files, the working directory, exported variables and background processes persist between calls, and survive the client disconnecting.
 - **No root and no images.** Packages come from the Nix binary cache, by name. The daemon runs as an ordinary user.
@@ -166,13 +166,29 @@ policy = "any"              # or "allowlist", for only `allow`, or "none"
 extra = []                  # added to the base set in every shell
 allow = []
 keep_unused = "7d"          # how long to keep an environment no shell uses
+
+[network]
+mode = "none"               # or "proxy"
+allow_hosts = []            # for the proxy
 ```
 
 A sandbox that exceeds its memory or task limit is stopped with its files, and the client is told which limit it hit. The limits are ceilings, not reservations: size `max_sandboxes` for the host.
 
 Packages must be in the binary cache: Elytra never builds them. The first shell with a new set of packages waits for them to download.
 
-`network.mode = "proxy"` is planned, and refused until it is implemented.
+### Network
+
+By default, sandboxes have no network apart from their own loopback interface. With the proxy, they can reach chosen hosts over HTTPS:
+
+```toml
+[network]
+mode = "proxy"
+allow_hosts = ["github.com", "*.githubusercontent.com", "pypi.org", "files.pythonhosted.org"]
+```
+
+`HTTPS_PROXY` and its relatives point to a forwarder in the sandbox, which relays to a proxy in the daemon. The proxy only makes HTTPS tunnels, with `CONNECT`, to port 443 of the listed names. `*.example.com` covers the names under `example.com` but not `example.com` itself. It refuses names that resolve to private, loopback or other special-use addresses, and connects to the address it checked, so DNS rebinding can't reach local services. Programs that ignore the proxy variables have no network.
+
+The proxy can't be combined with host directories. Every shell gets `socat`, which is the forwarder.
 
 ### Host directories
 
@@ -202,6 +218,7 @@ What Elytra doesn't protect against:
 - **Requests with the same token aren't isolated from each other**, apart from shell IDs being secret. Clients that mustn't share shells need their own tokens.
 - **Loopback traffic isn't encrypted.** If the daemon isn't running and nothing holds its port, another local user can listen on it and collect tokens from clients that connect. Socket activation, as in the NixOS module, keeps the port held.
 - **Code in a sandbox can change that sandbox's saved state**, such as its variables and working directory. This only affects that sandbox, and Elytra never interprets the state.
+- **With the proxy, data can be sent to any allowed host.** The proxy checks the name a tunnel is opened to, not the name inside TLS, so a content delivery network that serves an allowed name may serve others at the same addresses.
 - **Package downloads use the host's disk and bandwidth**, and any client can ask for any package in nixpkgs unless `packages.policy` says otherwise.
 - **Limits include gVisor's own use**, so a sandbox has a little less than its memory limit, and its task limit only approximates the number of processes in it.
 

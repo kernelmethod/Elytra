@@ -25,6 +25,32 @@ const INIT: &str = "trap '' HUP INT QUIT TERM USR1 USR2 ALRM PIPE
 : > /run/elytra/ready
 while :; do sleep infinity & wait; done";
 
+/// Where the proxy's socket is in a sandbox.
+const PROXY_DIRECTORY: &str = "/run/elytra/proxy";
+
+/// Starts the forwarder to the proxy, and restarts it if it stops. Commands
+/// are let in once it listens, or after five seconds.
+const START_FORWARDER: &str = "trap '' HUP INT QUIT TERM USR1 USR2 ALRM PIPE
+(while :; do
+  socat TCP-LISTEN:3128,bind=127.0.0.1,reuseaddr,fork UNIX-CONNECT:/run/elytra/proxy/socket
+  sleep 1
+done) > /dev/null 2>&1 &
+for i in $(seq 500); do
+  grep -q ' 0100007F:0C38 ' /proc/net/tcp 2> /dev/null && break
+  sleep 0.01
+done
+";
+
+/// The proxy's address, for the programs that look for it.
+const PROXY_VARIABLES: [&str; 6] = [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+];
+
 /// A script that waits until process 1 is ready, because runsc doesn't.
 pub(super) const AWAIT_INIT: &str = "until [ -e /run/elytra/ready ]; do sleep 0.01; done";
 
@@ -108,7 +134,7 @@ struct Namespace {
 
 impl Process {
     /// Describes a process that runs bash with these arguments.
-    fn new(environment: &Environment, args: &[&str], cwd: &'static str) -> Self {
+    fn new(environment: &Environment, args: &[&str], cwd: &'static str, proxied: bool) -> Self {
         let path = environment.path.display();
         let bash = format!("{path}/bin/bash");
         Self {
@@ -119,13 +145,16 @@ impl Process {
                 .chain(args.iter().map(|&arg| arg.into()))
                 .collect(),
             // The complete environment. Nothing comes from the daemon's.
-            env: vec![
+            env: [
                 format!("PATH={path}/bin"),
                 format!("HOME={HOME}"),
                 "USER=root".into(),
                 "LANG=C.UTF-8".into(),
                 format!("SSL_CERT_FILE={path}/etc/ssl/certs/ca-bundle.crt"),
-            ],
+            ]
+            .into_iter()
+            .chain(proxied.then(proxy_variables).into_iter().flatten())
+            .collect(),
             cwd,
             capabilities: Capabilities::default(),
             no_new_privileges: true,
@@ -133,17 +162,33 @@ impl Process {
     }
 
     /// Describes a process that belongs to a call.
-    pub(super) fn for_call(environment: &Environment, args: &[&str], call: &str) -> Self {
+    pub(super) fn for_call(
+        environment: &Environment,
+        args: &[&str],
+        call: &str,
+        proxied: bool,
+    ) -> Self {
         // A working directory that doesn't exist would be an error, and the
         // sandbox can delete any other.
-        let mut process = Self::new(environment, args, "/");
+        let mut process = Self::new(environment, args, "/", proxied);
         process.env.push(format!("{MARKER}={call}"));
         process
     }
 }
 
+fn proxy_variables() -> Vec<String> {
+    let address = format!("http://{}", crate::proxy::ADDRESS);
+    PROXY_VARIABLES
+        .iter()
+        .map(|name| format!("{name}={address}"))
+        .chain(["NO_PROXY", "no_proxy"].map(|name| format!("{name}=localhost,127.0.0.1,::1")))
+        .collect()
+}
+
 impl Spec {
-    fn new(environment: &Environment, host_mounts: &[HostMount]) -> Self {
+    /// `proxy` is the host directory with the proxy's socket, if the sandbox
+    /// uses it.
+    fn new(environment: &Environment, host_mounts: &[HostMount], proxy: Option<&Path>) -> Self {
         let mut mounts = vec![
             Mount {
                 destination: "/proc".into(),
@@ -164,6 +209,14 @@ impl Spec {
                 options: &["rbind", "ro", "nosuid", "nodev"],
             },
         ];
+        if let Some(proxy) = proxy {
+            mounts.push(Mount {
+                destination: PROXY_DIRECTORY.into(),
+                kind: "bind",
+                source: proxy.to_owned(),
+                options: &["rbind", "ro", "nosuid", "nodev", "noexec"],
+            });
+        }
         // The overlay is only for the root, so writes reach the host.
         mounts.extend(host_mounts.iter().map(|mount| Mount {
             destination: mount.target.clone(),
@@ -177,7 +230,12 @@ impl Spec {
         }));
         Self {
             oci_version: "1.2.1",
-            process: Process::new(environment, &["-c", INIT], WORKDIR),
+            process: Process::new(
+                environment,
+                &["-c", &init(proxy.is_some())],
+                WORKDIR,
+                proxy.is_some(),
+            ),
             root: Root {
                 path: "rootfs",
                 // Writes go to the overlay, not to `rootfs`.
@@ -195,14 +253,24 @@ impl Spec {
     }
 }
 
-/// Writes a bundle to `directory`, which must not exist yet.
+fn init(proxied: bool) -> String {
+    if proxied {
+        format!("{START_FORWARDER}{INIT}")
+    } else {
+        INIT.into()
+    }
+}
+
+/// Writes a bundle to `directory`, which must not exist yet. `proxy` is the
+/// directory with the proxy's socket, if the sandbox uses it.
 pub(super) fn create(
     directory: &Path,
     environment: &Environment,
     mounts: &[HostMount],
+    proxy: Option<&Path>,
 ) -> io::Result<()> {
     create_private_directory(directory)?;
-    let spec = serde_json::to_vec_pretty(&Spec::new(environment, mounts))?;
+    let spec = serde_json::to_vec_pretty(&Spec::new(environment, mounts, proxy))?;
     fs::write(directory.join("config.json"), spec)?;
     let root = directory.join("rootfs");
     create_root(&root, environment)?;
@@ -213,6 +281,9 @@ pub(super) fn create(
             .strip_prefix("/")
             .unwrap_or(mount.target.as_path());
         fs::create_dir_all(root.join(relative))?;
+    }
+    if proxy.is_some() {
+        fs::create_dir_all(root.join(PROXY_DIRECTORY.trim_start_matches('/')))?;
     }
     Ok(())
 }
@@ -272,7 +343,7 @@ mod tests {
     fn config_has_the_settings_that_matter() {
         let dir = tempfile::tempdir().unwrap();
         let bundle = dir.path().join("bundle");
-        create(&bundle, &environment(), &[]).unwrap();
+        create(&bundle, &environment(), &[], None).unwrap();
         let config = fs::read(bundle.join("config.json")).unwrap();
         let config: Value = serde_json::from_slice(&config).unwrap();
 
@@ -328,7 +399,7 @@ mod tests {
                 writable: true,
             },
         ];
-        create(&bundle, &environment(), &mounts).unwrap();
+        create(&bundle, &environment(), &mounts, None).unwrap();
         let config: Value =
             serde_json::from_slice(&fs::read(bundle.join("config.json")).unwrap()).unwrap();
         let mounts = config["mounts"].as_array().unwrap();
@@ -356,7 +427,7 @@ mod tests {
 
     #[test]
     fn environment_variables_are_a_fixed_list() {
-        let names: Vec<_> = Spec::new(&environment(), &[])
+        let names: Vec<_> = Spec::new(&environment(), &[], None)
             .process
             .env
             .iter()

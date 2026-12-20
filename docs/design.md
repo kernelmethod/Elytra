@@ -49,7 +49,7 @@ The host kernel, Nix daemon, `runsc`, the pinned nixpkgs, the operator's configu
 Residual risks:
 
 - A gVisor escape gives the attacker the daemon user's privileges. Operators should run the daemon as a dedicated user.
-- With the proxy enabled, data can be sent to any allowlisted host.
+- With the proxy enabled, data can be sent to any allowlisted host. The proxy checks the name in `CONNECT`, not the one inside the TLS connection, so a service that hosts other names at the same addresses, as content delivery networks do, can be reached through an allowlisted name.
 - Package downloads use host disk space and bandwidth.
 - A token gives full use of the tools. MCP clients often keep tokens in plain-text configuration, and anything that can read that file can use the server as that client.
 - Loopback traffic isn't encrypted. If the daemon isn't running, another local user could listen on its port and collect tokens from clients that connect. On shared machines, use systemd socket activation so the port is always held.
@@ -445,12 +445,14 @@ An LLM that needs another package creates a new shell. Adding packages to a runn
 
 In `proxy` mode the sandbox still has no network interface besides loopback:
 
-1. The daemon listens on a Unix socket in the sandbox's `sock/` directory, which is mounted read-only. `runsc` runs with `--host-uds=open` so the sandbox can connect.
-2. A forwarder in the sandbox listens on `127.0.0.1:3128` and relays to that socket. The proxy environment variables point to it.
-3. The proxy accepts only `CONNECT` requests to port 443 on allowlisted hosts.
-4. The proxy resolves names itself, rejects private, loopback, link-local and other special-use addresses, and connects to the exact address it checked. This prevents DNS rebinding.
+1. The daemon listens on a Unix socket in the sandbox's `proxy/` directory, which is mounted read-only at `/run/elytra/proxy`. `runsc run` gets `--host-uds=open` so the sandbox can connect. The socket is bound through a descriptor of its directory, because socket paths are limited to about 100 bytes and the state directory's path may be long.
+2. A forwarder in the sandbox, `socat`, listens on `127.0.0.1:3128` and relays to that socket. Process 1 starts it, restarts it if it stops, and lets commands in once it listens. `socat` is added to the packages of every shell in this mode, and listed in them. The proxy environment variables, in upper and lower case, point to the forwarder, and `NO_PROXY` covers the loopback names.
+3. The proxy accepts only `CONNECT` requests to port 443 of allowlisted host names. Addresses aren't accepted, in the request or in the allowlist. `*.example.com` allows the names under `example.com`, but not `example.com` itself. Plain HTTP requests get `405`, so the proxy never fetches anything itself.
+4. The proxy resolves each name once, refuses it if any of its addresses is private, loopback, link-local, shared, documentation, multicast or otherwise special-use, and connects only to addresses it checked. This prevents DNS rebinding. IPv4-mapped IPv6 addresses are checked as IPv4, and only global unicast IPv6 addresses are allowed, which rules out NAT64 and 6to4 prefixes that embed an IPv4 address.
+5. It never looks inside a tunnel, so a redirect to another host takes a new `CONNECT`, which is checked like any other.
+6. Each sandbox may have 32 tunnels at once. Destroying the sandbox closes its socket and its tunnels. Every request is logged, without its contents.
 
-Programs that ignore proxy settings have no network, which is the safe way to fail.
+Programs that ignore proxy settings have no network, which is the safe way to fail. Refusals are HTTP responses whose body says why, which `curl -v` and most libraries show.
 
 `--host-uds=open` applies to every mount, so a mounted directory containing a Unix socket would expose it. Proxy mode therefore can't be combined with named mounts in v1.
 
@@ -568,7 +570,10 @@ Security tests must each show that an attack fails. Tests are named by file and 
 | Call it with a foreign `Host` and a foreign `Origin`, each with a valid token | `http::foreign_hosts_and_origins_are_refused`, which also checks for CORS headers |
 | Use another client's `shell_id`, and check that the error matches an unknown ID | `http::shells_belong_to_their_client` |
 | Find a token in the logs, at any log level | `http::tokens_are_never_logged`, `mcp::a_client_can_come_back_to_its_shell` |
-| Reach the daemon's own port from inside a sandbox | `mcp::sandboxes_reach_neither_the_daemon_nor_its_environment`, with no network. The proxy mode doesn't exist yet |
+| Reach the daemon's own port from inside a sandbox | `mcp::sandboxes_reach_neither_the_daemon_nor_its_environment` with no network, and `mcp::the_proxy_reaches_only_allowed_hosts` with the proxy |
+| Use the proxy to reach a non-allowlisted host, a special-use address, another port, or plain HTTP | `mcp::the_proxy_reaches_only_allowed_hosts`, and the unit tests in `proxy::tests` |
+| Rebind an allowlisted name to a local address after the proxy checked it | `proxy::tests::names_are_resolved_once_and_the_checked_address_is_used`, `proxy::tests::names_with_special_use_addresses_are_refused` |
+| Use a redirect from an allowlisted host to reach another one | `proxy::tests::redirects_are_not_followed` |
 | Pass Nix syntax, path traversal and leading dashes as package names | `environment::rejects_anything_else`, the property test `environment::anything_accepted_is_a_plain_attribute_path`, `environment::rejects_unusable_packages` |
 | Find daemon environment variables inside a sandbox | `mcp::sandboxes_reach_neither_the_daemon_nor_its_environment`, `runtime::the_host_is_out_of_reach` |
 | Break the wrapper that runs commands and saves their state | The property test `shell::arbitrary_commands_do_not_break_the_shell`, and the other tests in `shell` |
@@ -581,7 +586,7 @@ Each threat in the [threat model](#threat-model) is covered as follows:
 |---|---|
 | Reading or changing host files | `runtime::the_host_is_out_of_reach`, `runtime::the_store_is_read_only` |
 | Kernel exploitation | `runtime::the_host_is_out_of_reach` checks that system calls go to gVisor and that the sandbox has no capabilities. An escape from gVisor is a residual risk |
-| Reaching local services or the internet | `runtime::the_host_is_out_of_reach`, `mcp::sandboxes_reach_neither_the_daemon_nor_its_environment` |
+| Reaching local services or the internet | `runtime::the_host_is_out_of_reach`, `mcp::sandboxes_reach_neither_the_daemon_nor_its_environment`, `mcp::the_proxy_reaches_only_allowed_hosts`, `proxy::tests` |
 | Exhausting memory, CPU, processes or disk | `service`, `runtime::disk_use_is_limited`, `shell::large_output_is_truncated`, `shell::timeouts_kill_everything_the_command_started`, `manager::tests::the_number_of_shells_is_limited` |
 | Running code on the host through Nix | The package name tests above, and `environment::refuses_packages_that_are_not_cached` |
 | Another local user or process calling the server | `http::requests_need_a_valid_token`, `http::unauthenticated_bodies_are_not_read`, `service` |
@@ -666,7 +671,7 @@ Authentication goes in with the listener. No commit should serve tools without i
 These don't depend on each other:
 
 - Named host mounts. *Done.*
-- The egress proxy, with tests for rebinding, redirects and special-use addresses.
+- The egress proxy, with tests for rebinding, redirects and special-use addresses. *Done.*
 - KVM platform support, with a benchmark comparing it to systrap.
 - OAuth, if a client that needs it has to be supported.
 
@@ -707,4 +712,4 @@ Checked with a prototype using a recent nixpkgs `gvisor` package. Step reference
 3. Should there be dedicated file upload and download tools? `shell` with `stdin` handles small text files but is awkward for binary data.
 4. Does any client that must be supported accept only OAuth? If so, OAuth moves from optional to required.
 5. How should an operator free abandoned shells before they expire? For now that means revoking the client's token or restarting the daemon. A local admin command may be needed.
-6. Should the in-sandbox forwarder be `socat` or a small static binary shipped with Elytra?
+6. The in-sandbox forwarder is `socat`, which adds a package to every shell in proxy mode. A small static binary shipped with Elytra would avoid that, at the cost of putting it in every sandbox's store view.

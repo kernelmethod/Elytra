@@ -45,11 +45,18 @@ pub(super) struct Runsc {
     /// Where runsc keeps its own state.
     root: PathBuf,
     platform: Platform,
+    /// Whether sandboxes may connect to Unix sockets in their mounts, which is
+    /// how they reach the proxy.
+    host_sockets: bool,
 }
 
 impl Runsc {
-    pub(super) fn new(root: PathBuf, platform: Platform) -> Self {
-        Self { root, platform }
+    pub(super) fn new(root: PathBuf, platform: Platform, host_sockets: bool) -> Self {
+        Self {
+            root,
+            platform,
+            host_sockets,
+        }
     }
 
     /// The option that says where runsc keeps its state. Every process of every
@@ -95,6 +102,9 @@ impl Runsc {
         let mut args = vec![RUNSC.into()];
         args.extend(self.options());
         args.extend([overlay_option, log_option]);
+        if self.host_sockets {
+            args.push("--host-uds=open".into());
+        }
         args.extend(["run", "--detach", "--bundle"].map(OsString::from));
         args.extend([bundle.into(), id.as_str().into()]);
         args
@@ -217,8 +227,17 @@ mod tests {
 
     #[test]
     fn run_options() {
-        let runsc = Runsc::new("/state/runsc".into(), Platform::Kvm);
+        let runsc = Runsc::new("/state/runsc".into(), Platform::Kvm, false);
         let id = SandboxId::random();
+        let proxied = Runsc::new("/state/runsc".into(), Platform::Kvm, true);
+        let with_sockets = proxied.run(
+            &id,
+            Path::new("/state/bundle"),
+            Path::new("/state/overlay"),
+            ByteSize::mib(1),
+            Path::new("/state/log"),
+        );
+        assert_eq!(with_sockets[8], "--host-uds=open");
         let args = runsc.run(
             &id,
             Path::new("/state/bundle"),

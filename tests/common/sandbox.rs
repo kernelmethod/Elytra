@@ -132,6 +132,7 @@ pub fn runtime(state: &Path, launcher: &str) -> Runtime {
         platform: Platform::Systrap,
         disk: DISK,
         cgroups: None,
+        proxy: None,
     })
     .unwrap()
 }

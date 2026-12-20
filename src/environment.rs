@@ -68,6 +68,11 @@ pub struct PackageName(String);
 impl PackageName {
     const MAX_LENGTH: usize = 128;
 
+    /// For names that Elytra itself uses, which are known to be valid.
+    pub(crate) fn from_static(name: &'static str) -> Self {
+        Self(name.to_owned())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

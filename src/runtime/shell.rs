@@ -146,7 +146,8 @@ impl Runtime {
 
         let call = random_id();
         let args = ["--norc", "-c", DRIVER, "bash", PREPARE, &command.command];
-        let process = bundle::Process::for_call(environment, &args, &call);
+        let proxied = self.0.proxy.is_some();
+        let process = bundle::Process::for_call(environment, &args, &call, proxied);
         let files = CallFiles::create(&self.0.directory(id), &call, &process).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 RuntimeError::SandboxDied
