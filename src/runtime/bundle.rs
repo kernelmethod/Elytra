@@ -1,7 +1,7 @@
 //! The OCI bundle: what a sandbox's file system and first process look like.
 
 use std::{
-    fs, io,
+    fs, io, iter,
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
@@ -28,6 +28,9 @@ while :; do sleep infinity & wait; done";
 /// A script that waits until process 1 is ready, because runsc doesn't.
 pub(super) const AWAIT_INIT: &str = "until [ -e /run/elytra/ready ]; do sleep 0.01; done";
 
+/// Identifies the processes that a call started, as an environment variable.
+pub(super) const MARKER: &str = "ELYTRA_CALL";
+
 /// The part of the OCI runtime specification that Elytra uses.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,7 +45,7 @@ struct Spec {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Process {
+pub(super) struct Process {
     terminal: bool,
     user: User,
     args: Vec<String>,
@@ -94,28 +97,47 @@ struct Namespace {
     kind: &'static str,
 }
 
+impl Process {
+    /// Describes a process that runs bash with these arguments.
+    fn new(environment: &Environment, args: &[&str], cwd: &'static str) -> Self {
+        let path = environment.path.display();
+        let bash = format!("{path}/bin/bash");
+        Self {
+            terminal: false,
+            // This is the daemon's user on the host.
+            user: User { uid: 0, gid: 0 },
+            args: iter::once(bash)
+                .chain(args.iter().map(|&arg| arg.into()))
+                .collect(),
+            // The complete environment. Nothing comes from the daemon's.
+            env: vec![
+                format!("PATH={path}/bin"),
+                format!("HOME={HOME}"),
+                "USER=root".into(),
+                "LANG=C.UTF-8".into(),
+                format!("SSL_CERT_FILE={path}/etc/ssl/certs/ca-bundle.crt"),
+            ],
+            cwd,
+            capabilities: Capabilities::default(),
+            no_new_privileges: true,
+        }
+    }
+
+    /// Describes a process that belongs to a call.
+    pub(super) fn for_call(environment: &Environment, args: &[&str], call: &str) -> Self {
+        // A working directory that doesn't exist would be an error, and the
+        // sandbox can delete any other.
+        let mut process = Self::new(environment, args, "/");
+        process.env.push(format!("{MARKER}={call}"));
+        process
+    }
+}
+
 impl Spec {
     fn new(environment: &Environment) -> Self {
-        let path = environment.path.display();
         Self {
             oci_version: "1.2.1",
-            process: Process {
-                terminal: false,
-                // This is the daemon's user on the host.
-                user: User { uid: 0, gid: 0 },
-                args: vec![format!("{path}/bin/bash"), "-c".into(), INIT.into()],
-                // The complete environment. Nothing comes from the daemon's.
-                env: vec![
-                    format!("PATH={path}/bin"),
-                    format!("HOME={HOME}"),
-                    "USER=root".into(),
-                    "LANG=C.UTF-8".into(),
-                    format!("SSL_CERT_FILE={path}/etc/ssl/certs/ca-bundle.crt"),
-                ],
-                cwd: WORKDIR,
-                capabilities: Capabilities::default(),
-                no_new_privileges: true,
-            },
+            process: Process::new(environment, &["-c", INIT], WORKDIR),
             root: Root {
                 path: "rootfs",
                 // Writes go to the overlay, not to `rootfs`.

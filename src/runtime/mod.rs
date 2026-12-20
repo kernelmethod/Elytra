@@ -2,7 +2,9 @@
 
 mod bundle;
 pub mod launch;
+mod output;
 mod runsc;
+mod shell;
 
 use std::{
     fmt, io,
@@ -21,7 +23,10 @@ use crate::{
 };
 
 use runsc::Runsc;
+
+pub use output::StreamOutput;
 pub use runsc::{Container, ContainerStatus};
+pub use shell::{CommandResult, Ending, MAX_COMMAND, ShellCommand};
 
 /// How long a sandbox may take to start. It normally takes well under a second.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
@@ -32,14 +37,18 @@ pub struct SandboxId(String);
 
 impl SandboxId {
     pub fn random() -> Self {
-        let mut bytes = [0; 16];
-        getrandom::fill(&mut bytes).expect("the kernel always provides random bytes");
-        Self(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+        Self(random_id())
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+fn random_id() -> String {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).expect("the kernel always provides random bytes");
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 impl fmt::Display for SandboxId {
@@ -76,6 +85,10 @@ pub enum RuntimeError {
     Io(#[from] io::Error),
     #[error("starting the sandbox was interrupted")]
     Interrupted,
+    #[error("the sandbox stopped working, so its files and processes are lost")]
+    SandboxDied,
+    #[error("the command {0}")]
+    InvalidCommand(&'static str),
 }
 
 /// Manages sandboxes in a state directory. Clones share their state.

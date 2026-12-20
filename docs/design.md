@@ -2,7 +2,7 @@
 
 Elytra is an MCP server that gives an LLM a shell inside a gVisor sandbox whose tools come from Nix. A background daemon creates and manages the sandboxes, and serves MCP over HTTP to clients that present a valid token.
 
-Status: draft. Steps 1 to 3 of the [implementation plan](#implementation-plan) are done. Behaviour marked *verified* was checked with a throwaway prototype; [Verification status](#verification-status) lists what was and wasn't.
+Status: draft. Steps 1 to 4 of the [implementation plan](#implementation-plan) are done. Behaviour marked *verified* was checked with a throwaway prototype; [Verification status](#verification-status) lists what was and wasn't.
 
 ## Goals
 
@@ -185,17 +185,23 @@ Each tool error has a stable code and a message the LLM can act on: `shell_not_f
 
 ### State between calls
 
-Every call runs as a separate `runsc exec` of a small bash wrapper. The wrapper restores the saved state, evaluates the command, and saves the state on exit:
+Every call runs as a separate `runsc exec` of a bash process that does this:
 
-```bash
-d=/run/elytra
-[ -f "$d/env" ] && . "$d/env" 2>/dev/null
-[ -f "$d/cwd" ] && cd "$(cat "$d/cwd")"
-trap 'export -n ELYTRA_CALL; export -p > "$d/env"; pwd > "$d/cwd"' EXIT
-eval "$1"
-```
+1. Restore the working directory and the exported variables from `/run/elytra`. Variables that an earlier call unset stay unset.
+2. Evaluate the command.
+3. On exit, write the state to temporary files named after the call.
 
-This is a sketch. The final version must also handle a deleted working directory, an unwritable state directory and readonly variables. `ELYTRA_CALL` must not be saved, or the next call would inherit an old marker (see [Timeouts](#timeouts-and-cancellation)).
+A second, very short `runsc exec` then moves those files into place and reports the working directory. The daemon skips that for a killed command and deletes the files instead. This matters because bash also runs its exit trap on `SIGTERM`, so a killed command does save its state.
+
+The scripts are in `src/runtime/scripts/`. They handle these cases:
+
+- **Unusual commands.** Saving works after `set -e`, `set -x`, a changed `PATH`, functions named `cd` or `export`, and a trap of the command's own. It uses only builtins, since a program can't start if the exported variables are too large. State isn't saved if the command replaces the shell with `exec`, or if it both sets its own exit trap and calls `exit`.
+- **A deleted working directory.** The next command starts in `/workspace` and gets a note on standard error. Without the note, something like `rm -r *` could hit the wrong directory.
+- **State that can't be saved**, such as on a full disk. The call gets a note on standard error, and the previous state stays.
+
+`ELYTRA_CALL` identifies the processes of a call (see [Timeouts](#timeouts-and-cancellation)) and isn't saved, or the next call would inherit an old marker.
+
+The command is passed to `runsc` in a file that only the daemon's user can read. As an argument, any local user could see it in the process list, along with any secrets in it.
 
 | Persists | Doesn't persist |
 |---|---|
@@ -216,9 +222,9 @@ Calls to one shell run one at a time, in order, because they share state. The ti
 
 - **Use pipes, never regular files, for stdout and stderr.** When the prototype pointed `runsc exec` at a regular file that the host was also writing to, output was overwritten.
 - Read both streams at the same time and keep reading after the cap is reached, so the command doesn't block.
-- Keep the first and last 32 KiB of each stream and report how much was dropped.
-- `runsc exec` exits with 128 when it can't run the command, such as when the sandbox is dead. A command can exit with 128 too, so the code alone doesn't tell them apart.
-- **Don't wait for end-of-file.** A background child keeps the pipe open after the command finishes. When the `runsc exec` client exits, drain for a short grace period and then close.
+- Keep the first and last 32 KiB of each stream, with a note in between that says how much was dropped.
+- `runsc exec` exits with 128 when it can't run the command, such as when the sandbox is dead. A command can exit with 128 too, so the code alone doesn't tell them apart. `--internal-pid-file` does: `runsc` writes it only if the command started.
+- **Don't wait for end-of-file.** A background child keeps the pipe open after the command finishes. When the `runsc exec` client exits, drain for 200 ms and then close.
 
 Background processes should redirect their output to a file, such as `server > log 2>&1 &`. The tool description says so.
 
@@ -227,11 +233,13 @@ Background processes should redirect their output to a file, such as `server > l
 Killing the `runsc exec` client does **not** stop the command inside the sandbox. A timeout, a closed response stream and a revoked token all use this sequence:
 
 1. Send `SIGTERM` to the command's process group inside the sandbox. `--internal-pid-file` gives its ID.
-2. After two seconds, send `SIGKILL` to the group.
-3. Kill any process whose environment contains this call's `ELYTRA_CALL` marker. This catches children that moved to a new session, which survive step 2.
+2. After two seconds, or once the group is gone, send `SIGKILL` to the group.
+3. Kill any process whose environment contains this call's `ELYTRA_CALL` marker. This catches children that moved to a new session, which survive step 2. Repeat until there are none, because they may be starting new ones.
 4. If the client still hasn't exited, or the sandbox doesn't respond, destroy the sandbox.
 
 Over HTTP, closing the response stream is how a client cancels, and the specification requires servers to treat it that way. Elytra does the same for older revisions, where a `notifications/cancelled` message can't be matched to its request without a session. A client that loses its connection therefore loses the running command, but keeps the shell.
+
+Steps 1 to 3 are a script that runs in the sandbox, where hostile code could interfere with it. The daemon therefore limits its time and output, like those of every script it runs there, and destroys the sandbox if one fails.
 
 Hostile code can clear its environment to avoid step 3. It then keeps running, but still within the sandbox's limits, until the shell is destroyed.
 
@@ -254,6 +262,7 @@ Sandboxes live in a temporary directory, created with mode `0700` and checked fo
     ├── bundle/             config.json and rootfs/
     ├── runsc.log           errors from starting the sandbox
     ├── overlay/            backing storage for sandbox writes
+    ├── call-<id>/          the running command and its process ID
     └── sock/               egress proxy socket, if enabled
 ```
 
@@ -503,7 +512,7 @@ elytra/
 │   ├── mcp.rs              tool definitions and error mapping
 │   ├── manager.rs          registry, ownership, expiry
 │   ├── environment.rs      Nix builds and GC roots
-│   ├── runtime/            bundle, launch, exec, cgroup, runsc commands
+│   ├── runtime/            bundle, launch, shell, output, cgroup, runsc commands
 │   ├── proxy.rs
 │   └── doctor.rs
 └── tests/                  integration tests
@@ -629,8 +638,8 @@ Checked with a prototype using a recent nixpkgs `gvisor` package. Step reference
 | Rootless `runsc` starts a sandbox from a Nix closure | Verified, on systrap and KVM |
 | Mounting each path separately fails at about 256 mounts | Verified |
 | Single-mount store view, with exec and delete from outside | Verified with 1,011 paths, and by an integration test with more than 300 |
-| Saved working directory, variables and exit codes | Verified |
-| Killing the client leaves the command running; the kill sequence stops it | Verified with `SIGKILL`; the `SIGTERM` stage is untested (step 4) |
+| Saved working directory, variables and exit codes | Verified, by integration tests |
+| Killing the client leaves the command running; the kill sequence stops it | Verified, by integration tests |
 | Disk-backed overlay enforces its size limit | Verified, by an integration test |
 | `config.json` limits are ignored when rootless | Verified for memory and tasks |
 | Downloads allowed but builds refused when realising output paths | Verified, by an integration test |

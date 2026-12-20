@@ -100,10 +100,38 @@ impl Runsc {
         command
     }
 
+    /// Prepares the command described by a file. Its process ID in the sandbox
+    /// is written to `pid_file` if it starts.
+    ///
+    /// Other users on the host can see command lines, so this is the way to run
+    /// anything that comes from a client.
+    pub(super) fn exec_file(&self, id: &SandboxId, process: &Path, pid_file: &Path) -> Command {
+        let mut command = self.command();
+        command
+            .args(["exec", "--process"])
+            .arg(process)
+            .arg("--internal-pid-file")
+            .arg(pid_file)
+            .arg(id.as_str());
+        command
+    }
+
+    /// Prepares one of Elytra's own scripts. Unlike with `exec`, the sandbox
+    /// can't prevent this by deleting the initial working directory.
+    pub(super) fn script(&self, id: &SandboxId, script: &str, args: &[&str]) -> Command {
+        let mut command = self.command();
+        command
+            .args(["exec", "--cwd=/", id.as_str()])
+            .args(["bash", "--norc", "-c", script, "bash"])
+            .args(args);
+        command
+    }
+
     /// Waits until a sandbox's first process is ready.
     pub(super) async fn await_init(&self, id: &SandboxId) -> Result<(), RuntimeError> {
-        let command = self.exec(id, &["bash", "-c", AWAIT_INIT]);
-        run(command, "start the sandbox").await.map(drop)
+        run(self.script(id, AWAIT_INIT, &[]), "start the sandbox")
+            .await
+            .map(drop)
     }
 
     pub(super) async fn list(&self) -> Result<Vec<Container>, RuntimeError> {
