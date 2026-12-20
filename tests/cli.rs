@@ -75,9 +75,11 @@ fn doctor_reports_every_check() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
     let settings = format!(
-        "[daemon]\nstate_dir = {:?}\n[auth]\ntokens_file = {:?}\n[http]\nlisten = \"127.0.0.1:0\"\n",
+        "[daemon]\nstate_dir = {:?}\n[auth]\ntokens_file = {:?}\n[http]\nlisten = \"127.0.0.1:0\"\n\
+         [mounts.a]\nsource = {:?}\ntarget = \"/a\"\n",
         dir.path().join("state"),
         dir.path().join("tokens.toml"),
+        dir.path(),
     );
     fs::write(&config, settings).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_elytra"))
@@ -94,6 +96,7 @@ fn doctor_reports_every_check() {
         "state directory",
         "port",
         "tokens",
+        "mounts",
     ] {
         let line = report
             .lines()
@@ -102,6 +105,10 @@ fn doctor_reports_every_check() {
     }
     assert!(
         report.contains("warning  tokens: no client has a token"),
+        "{report}"
+    );
+    assert!(
+        report.contains("ok       mounts: every source is a directory this user can read"),
         "{report}"
     );
     // It succeeds unless something fails, and changes nothing.

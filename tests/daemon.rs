@@ -79,7 +79,7 @@ async fn victim() {
     let config = Config::load(Path::new(&config)).unwrap();
     let daemon = Daemon::start(&config, ELYTRA.into()).await.unwrap();
     let manager = daemon.manager();
-    let shell = manager.create(&client(), &[]).await.unwrap();
+    let shell = manager.create(&client(), &[], &[]).await.unwrap();
     run(
         manager,
         shell.as_str(),
@@ -93,7 +93,7 @@ async fn victim() {
     let client = client();
     let (_, _) = tokio::join!(
         run(manager, shell.as_str(), "sleep 1000"),
-        manager.create(&client, &[])
+        manager.create(&client, &[], &[])
     );
 }
 
@@ -146,7 +146,7 @@ async fn only_one_daemon_can_use_a_state_directory() {
         return;
     };
     let daemon = setup.start().await;
-    let shell = daemon.manager().create(&client(), &[]).await.unwrap();
+    let shell = daemon.manager().create(&client(), &[], &[]).await.unwrap();
 
     let mut second = Command::new(ELYTRA)
         .arg("daemon")
@@ -183,7 +183,7 @@ async fn idle_shells_expire() {
         return;
     };
     let daemon = setup.start().await;
-    let shell = daemon.manager().create(&client(), &[]).await.unwrap();
+    let shell = daemon.manager().create(&client(), &[], &[]).await.unwrap();
     let result = run(daemon.manager(), shell.as_str(), "echo hello").await;
     assert_eq!(result.unwrap().stdout.text, "hello\n");
 

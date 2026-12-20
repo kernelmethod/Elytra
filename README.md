@@ -13,7 +13,7 @@ The [design](docs/design.md) describes how it works and why.
 
 | Tool | Does |
 |---|---|
-| `create_shell` | Starts a sandbox with the base packages (bash, coreutils, grep, sed, awk, find, tar, gzip, procps and CA certificates) and any nixpkgs attributes the client names, such as `jq` or `python3Packages.requests`. Returns a `shell_id` |
+| `create_shell` | Starts a sandbox with the base packages (bash, coreutils, grep, sed, awk, find, tar, gzip, procps and CA certificates), any nixpkgs attributes the client names, such as `jq` or `python3Packages.requests`, and any of the operator's [host directories](#host-directories) it asks for. Returns a `shell_id` |
 | `shell` | Runs a bash command in a shell, with optional input and timeout. Returns the exit code, output, duration and working directory |
 | `destroy_shell` | Deletes a shell and its files |
 
@@ -172,7 +172,24 @@ A sandbox that exceeds its memory or task limit is stopped with its files, and t
 
 Packages must be in the binary cache: Elytra never builds them. The first shell with a new set of packages waits for them to download.
 
-`network.mode = "proxy"` and `[mounts]` are planned, and refused until they are implemented.
+`network.mode = "proxy"` is planned, and refused until it is implemented.
+
+### Host directories
+
+By default, sandboxes see no host directory. The operator can name directories that clients may ask for by name, when they create a shell:
+
+```toml
+[mounts.docs]
+source = "/srv/docs"        # on the host; must be a directory
+target = "/docs"            # in the sandbox
+
+[mounts.out]
+source = "/srv/elytra-out"
+target = "/workspace/out"
+writable = true             # read-only otherwise
+```
+
+Clients see the names and targets, never the host's paths. Anything in a sandbox that uses a writable mount can change or delete the files in it, at once and for good, and what it writes there doesn't count toward the disk limit. Files it creates belong to the user that runs the daemon. Symbolic links in a mount can't lead out of it.
 
 ## Security
 

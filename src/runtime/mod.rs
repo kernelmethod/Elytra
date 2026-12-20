@@ -29,7 +29,7 @@ use crate::{
 use cgroup::{Cgroups, Limit};
 use runsc::Runsc;
 
-pub use bundle::WORKDIR;
+pub use bundle::{HostMount, WORKDIR};
 pub use output::{KEEP_OUTPUT, StreamOutput};
 pub(crate) use runsc::RUNSC;
 pub use runsc::{Container, ContainerStatus};
@@ -176,11 +176,13 @@ impl Runtime {
         &self,
         id: &SandboxId,
         environment: &Environment,
+        mounts: &[HostMount],
     ) -> Result<(), RuntimeError> {
         let (sender, receiver) = oneshot::channel();
         let runtime = self.clone();
         let id = id.clone();
         let environment = environment.clone();
+        let mounts = mounts.to_vec();
         // Interrupting runsc halfway could leave processes that it has no
         // record of, so this always runs to completion.
         tokio::spawn(async move {
@@ -189,9 +191,10 @@ impl Runtime {
                     tracing::error!(%id, %error, "couldn't clean up after an unfinished start");
                 }
             };
-            let result = tokio::time::timeout(START_TIMEOUT, runtime.0.start(&id, &environment))
-                .await
-                .unwrap_or(Err(RuntimeError::TimedOut));
+            let result =
+                tokio::time::timeout(START_TIMEOUT, runtime.0.start(&id, &environment, &mounts))
+                    .await
+                    .unwrap_or(Err(RuntimeError::TimedOut));
             if let Err(error) = &result {
                 tracing::error!(%id, %error, "the sandbox didn't start");
             }
@@ -271,7 +274,12 @@ impl Inner {
         self.sandboxes.join(id.as_str())
     }
 
-    async fn start(&self, id: &SandboxId, environment: &Environment) -> Result<(), RuntimeError> {
+    async fn start(
+        &self,
+        id: &SandboxId,
+        environment: &Environment,
+        mounts: &[HostMount],
+    ) -> Result<(), RuntimeError> {
         const ACTION: &str = "start the sandbox";
 
         let directory = self.directory(id);
@@ -279,7 +287,7 @@ impl Inner {
         let overlay = directory.join("overlay");
         let log = directory.join("runsc.log");
         create_private_directory(&overlay)?;
-        bundle::create(&bundle, environment)?;
+        bundle::create(&bundle, environment, mounts)?;
 
         let mut command = Command::new(&self.launcher);
         command.arg("__launch");

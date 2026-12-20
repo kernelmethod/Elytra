@@ -60,7 +60,12 @@ impl Backend for Fake {
         }))
     }
 
-    async fn start(&self, id: &SandboxId, _environment: &Environment) -> Result<(), RuntimeError> {
+    async fn start(
+        &self,
+        id: &SandboxId,
+        _environment: &Environment,
+        _mounts: &[HostMount],
+    ) -> Result<(), RuntimeError> {
         self.delay().await;
         if count_down(&self.failing_starts) {
             return Err(RuntimeError::Failed("start the sandbox"));
@@ -124,7 +129,7 @@ fn client(name: &str) -> ClientId {
 
 impl Manager<Fake> {
     async fn open(&self, name: &str) -> String {
-        let id = self.create(&client(name), &[]).await.unwrap();
+        let id = self.create(&client(name), &[], &[]).await.unwrap();
         id.as_str().to_owned()
     }
 
@@ -275,7 +280,10 @@ async fn limits_can_be_practically_infinite() {
     let shell = manager.open("alice").await;
     manager.pass(1000 * HOUR).await;
     manager.call("alice", &shell, "true").await.unwrap();
-    let error = manager.create(&client("alice"), &[]).await.unwrap_err();
+    let error = manager
+        .create(&client("alice"), &[], &[])
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("expires in"), "{error}");
 }
 
@@ -368,7 +376,10 @@ async fn the_number_of_shells_is_limited() {
     manager.pass(HOUR).await;
     manager.open("alice").await;
 
-    let error = manager.create(&client("alice"), &[]).await.unwrap_err();
+    let error = manager
+        .create(&client("alice"), &[], &[])
+        .await
+        .unwrap_err();
     assert_eq!(
         error.to_string(),
         "you already have 2 shells, which is the most you can have; destroy one, or wait for \
@@ -377,12 +388,15 @@ async fn the_number_of_shells_is_limited() {
 
     // Others aren't told when the shells of someone else expire.
     manager.open("bob").await;
-    let error = manager.create(&client("carol"), &[]).await.unwrap_err();
+    let error = manager
+        .create(&client("carol"), &[], &[])
+        .await
+        .unwrap_err();
     assert_eq!(
         error.to_string(),
         "the server already has 3 shells, which is the most it can have; try again later"
     );
-    let error = manager.create(&client("bob"), &[]).await.unwrap_err();
+    let error = manager.create(&client("bob"), &[], &[]).await.unwrap_err();
     assert!(
         matches!(
             error,
@@ -405,9 +419,9 @@ async fn shells_that_are_being_created_count() {
     *manager.backend().delay.lock().unwrap() = 10 * SECOND;
     let alice = client("alice");
     let (a, b, c) = tokio::join!(
-        manager.create(&alice, &[]),
-        manager.create(&alice, &[]),
-        manager.create(&alice, &[]),
+        manager.create(&alice, &[], &[]),
+        manager.create(&alice, &[], &[]),
+        manager.create(&alice, &[], &[]),
     );
     assert!(a.is_ok() && b.is_ok());
     assert!(matches!(c, Err(ManagerError::ClientLimit { .. })), "{c:?}");
@@ -419,7 +433,10 @@ async fn failed_creation_leaves_nothing_behind() {
     let fake = manager.backend();
     fake.failing_starts.store(5, Ordering::SeqCst);
     for _ in 0..5 {
-        let error = manager.create(&client("alice"), &[]).await.unwrap_err();
+        let error = manager
+            .create(&client("alice"), &[], &[])
+            .await
+            .unwrap_err();
         assert!(matches!(error, ManagerError::Runtime(_)), "{error:?}");
         assert_eq!(manager.shells(), 0);
     }
@@ -433,7 +450,7 @@ async fn abandoned_creation_leaves_nothing_behind() {
     // While preparing the environment, and while starting the sandbox.
     for seconds in [5, 15] {
         let create = timeout(seconds * SECOND, async {
-            manager.create(&client("alice"), &[]).await
+            manager.create(&client("alice"), &[], &[]).await
         });
         assert!(create.await.is_err());
         sleep(20 * SECOND).await;
@@ -498,7 +515,7 @@ async fn revoking_a_client_ends_only_its_shells() {
     };
     let (running, created, ()) = tokio::join!(
         manager.call("alice", &alice, "sleep 60"),
-        manager.create(&creator, &[]),
+        manager.create(&creator, &[], &[]),
         revoke
     );
     assert_closed(running, CloseReason::Revoked);
@@ -506,7 +523,7 @@ async fn revoking_a_client_ends_only_its_shells() {
     manager.call("bob", &bob, "true").await.unwrap();
 
     // A request that was let in just before the client was revoked.
-    let late = manager.create(&creator, &[]).await;
+    let late = manager.create(&creator, &[], &[]).await;
     assert_closed(late.map(|_| Ending::Exited(0)), CloseReason::Revoked);
 
     // A client with the same name but another token doesn't inherit anything.
@@ -527,7 +544,7 @@ async fn shutting_down_ends_everything() {
     );
     assert_closed(running, CloseReason::ShuttingDown);
     assert_eq!((manager.backend().sandboxes(), manager.shells()), (0, 0));
-    let error = manager.create(&client("bob"), &[]).await.unwrap_err();
+    let error = manager.create(&client("bob"), &[], &[]).await.unwrap_err();
     assert!(matches!(
         error,
         ManagerError::Closed(CloseReason::ShuttingDown)
@@ -550,7 +567,7 @@ async fn sandboxes_that_resist_count_until_they_are_gone() {
         sleep(3 * SECOND).await;
         // The shell is unusable at once, but not yet gone.
         assert_not_found(manager.call("alice", &shell, "true").await);
-        let error = manager.create(&alice, &[]).await.unwrap_err();
+        let error = manager.create(&alice, &[], &[]).await.unwrap_err();
         assert!(matches!(error, ManagerError::ClientLimit { .. }));
     };
     let (destroyed, ()) = tokio::join!(destroy, meanwhile);

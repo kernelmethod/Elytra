@@ -187,8 +187,13 @@ fn check_supported(config: &Config) -> anyhow::Result<()> {
     if config.network.mode != NetworkMode::None {
         bail!("network.mode = \"proxy\" isn't implemented yet");
     }
-    if !config.mounts.is_empty() {
-        bail!("mounts aren't implemented yet");
+    for (name, mount) in &config.mounts {
+        let source = mount.source.display();
+        let metadata = fs::metadata(&mount.source)
+            .with_context(|| format!("mounts.{name}.source {source} can't be used"))?;
+        if !metadata.is_dir() {
+            bail!("mounts.{name}.source {source} isn't a directory");
+        }
     }
     Ok(())
 }
@@ -276,10 +281,19 @@ mod tests {
         let error = unsupported(&format!("{no_limits}[network]\nmode = \"proxy\""));
         assert!(error.contains("network.mode"), "{error}");
         let error = unsupported(&format!(
-            "{no_limits}[mounts.a]\nsource = \"/a\"\ntarget = \"/b\""
+            "{no_limits}[mounts.a]\nsource = \"/nonexistent\"\ntarget = \"/b\""
         ));
-        assert!(error.contains("mounts"), "{error}");
+        assert!(
+            error.contains("mounts.a.source /nonexistent can't be used"),
+            "{error}"
+        );
+        let error = unsupported(&format!(
+            "{no_limits}[mounts.a]\nsource = \"/dev/null\"\ntarget = \"/b\""
+        ));
+        assert!(error.contains("isn't a directory"), "{error}");
         check_supported(&toml::from_str(no_limits).unwrap()).unwrap();
+        let mount = format!("{no_limits}[mounts.a]\nsource = \"/\"\ntarget = \"/b\"");
+        check_supported(&toml::from_str(&mount).unwrap()).unwrap();
     }
 
     #[test]

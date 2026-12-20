@@ -13,7 +13,7 @@ use std::{
 use elytra::{
     config::{ByteSize, Packages, Platform},
     environment::{BuildLimits, Environment, EnvironmentBuilder},
-    runtime::{CommandResult, Runtime, RuntimeOptions, SandboxId, ShellCommand},
+    runtime::{CommandResult, HostMount, Runtime, RuntimeOptions, SandboxId, ShellCommand},
 };
 use tempfile::TempDir;
 
@@ -58,8 +58,15 @@ impl Fixture {
     }
 
     pub async fn start(&self) -> SandboxId {
+        self.start_with(&[]).await
+    }
+
+    pub async fn start_with(&self, mounts: &[HostMount]) -> SandboxId {
         let id = SandboxId::random();
-        self.runtime.start(&id, &self.environment).await.unwrap();
+        self.runtime
+            .start(&id, &self.environment, mounts)
+            .await
+            .unwrap();
         id
     }
 

@@ -2,7 +2,12 @@
 //!
 //! A handler serves one request. Which client sent it is decided in `http.rs`.
 
-use std::{borrow::Cow, collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::http::request;
 use rmcp::{
@@ -22,7 +27,7 @@ use crate::{
     config::{Config, Enforcement, NetworkMode},
     environment::{BASE_PACKAGES, EnvironmentError, MAX_REQUESTED, PackageName},
     manager::{Backend, ClientId, CloseReason, CommandRequest, Manager, ManagerError},
-    runtime::{Ending, KEEP_OUTPUT, MAX_COMMAND, RuntimeError, WORKDIR},
+    runtime::{Ending, HostMount, KEEP_OUTPUT, MAX_COMMAND, RuntimeError, WORKDIR},
 };
 
 /// How often a client hears that its request is still being worked on.
@@ -55,6 +60,8 @@ struct Settings {
     limits: LimitsInfo,
     idle_timeout: Duration,
     max_lifetime: Duration,
+    /// The host directories that clients may ask for, by name.
+    mounts: BTreeMap<String, HostMount>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +69,16 @@ struct Settings {
 struct CreateShell {
     #[serde(default)]
     packages: Vec<String>,
+    #[serde(default)]
+    mounts: BTreeSet<String>,
+}
+
+/// A mount as the client sees it, without the host's path.
+#[derive(Debug, Serialize)]
+struct MountInfo {
+    name: String,
+    path: String,
+    writable: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -73,6 +90,7 @@ struct CreatedShell {
     limits: LimitsInfo,
     idle_timeout: String,
     max_lifetime: String,
+    mounts: Vec<MountInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -198,6 +216,18 @@ impl<B: Backend> Handler<B> {
             },
             idle_timeout: config.sandbox.idle_timeout,
             max_lifetime: config.sandbox.max_lifetime,
+            mounts: config
+                .mounts
+                .iter()
+                .map(|(name, mount)| {
+                    let mount = HostMount {
+                        source: mount.source.clone(),
+                        target: mount.target.clone(),
+                        writable: mount.writable,
+                    };
+                    (name.clone(), mount)
+                })
+                .collect(),
         };
         Self {
             manager,
@@ -216,9 +246,26 @@ impl<B: Backend> Handler<B> {
             .map(PackageName::try_from)
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| ToolError::new("invalid_argument", error))?;
-        let id = self.manager.create(client, &packages).await?;
-
         let settings = &self.settings;
+        let mut mounts = Vec::new();
+        let mut infos = Vec::new();
+        for name in arguments.mounts {
+            let Some(mount) = settings.mounts.get(&name) else {
+                let message = format!(
+                    "there is no mount named {name:?}; the operator defined {}",
+                    describe_mounts(&settings.mounts)
+                );
+                return Err(ToolError::new("unknown_mount", message));
+            };
+            infos.push(MountInfo {
+                path: mount.target.display().to_string(),
+                writable: mount.writable,
+                name,
+            });
+            mounts.push(mount.clone());
+        }
+        let id = self.manager.create(client, &packages, &mounts).await?;
+
         let mut all = settings.packages.clone();
         all.extend(packages.iter().map(ToString::to_string));
         Ok(CreatedShell {
@@ -229,6 +276,7 @@ impl<B: Backend> Handler<B> {
             limits: settings.limits.clone(),
             idle_timeout: humantime::format_duration(settings.idle_timeout).to_string(),
             max_lifetime: humantime::format_duration(settings.max_lifetime).to_string(),
+            mounts: infos,
         })
     }
 
@@ -303,6 +351,25 @@ impl<B: Backend> Handler<B> {
     }
 }
 
+/// Lists the mounts for the client, without the host's paths.
+fn describe_mounts(mounts: &BTreeMap<String, HostMount>) -> String {
+    if mounts.is_empty() {
+        return "none".into();
+    }
+    let described: Vec<_> = mounts
+        .iter()
+        .map(|(name, mount)| {
+            let access = if mount.writable {
+                "writable"
+            } else {
+                "read-only"
+            };
+            format!("`{name}` at {} ({access})", mount.target.display())
+        })
+        .collect();
+    described.join(", ")
+}
+
 fn milliseconds(duration: Duration) -> u64 {
     duration.as_millis().try_into().unwrap_or(u64::MAX)
 }
@@ -356,11 +423,15 @@ impl<B: Backend> ServerHandler for Handler<B> {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(tools()))
+        Ok(ListToolsResult::with_all_items(tools(
+            &self.settings.mounts,
+        )))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tools().into_iter().find(|tool| tool.name == name)
+        tools(&self.settings.mounts)
+            .into_iter()
+            .find(|tool| tool.name == name)
     }
 
     async fn call_tool(
@@ -393,9 +464,33 @@ impl<B: Backend> ServerHandler for Handler<B> {
     }
 }
 
-fn tools() -> Vec<Tool> {
+fn tools(mounts: &BTreeMap<String, HostMount>) -> Vec<Tool> {
     let string = || json!({ "type": "string" });
     let count = || json!({ "type": "integer", "minimum": 0 });
+    let mut create_inputs = json!({
+        "packages": {
+            "type": "array",
+            "items": string(),
+            "maxItems": MAX_REQUESTED,
+            "description": "nixpkgs attribute names of packages to add, such as `jq`, \
+                            `nodejs` or `python3Packages.requests`. The first use of a \
+                            package may take a while, because it has to be downloaded.",
+        },
+    });
+    // Clients only learn about mounts if there are any.
+    if let Some(inputs) = create_inputs.as_object_mut().filter(|_| !mounts.is_empty()) {
+        let mounts_input = json!({
+            "type": "array",
+            "items": { "enum": mounts.keys().collect::<Vec<_>>() },
+            "uniqueItems": true,
+            "description": format!(
+                "Names of host directories to make available in the shell: {}. Changes to a \
+                 writable one reach the host at once, and stay after the shell is deleted.",
+                describe_mounts(mounts)
+            ),
+        });
+        inputs.insert("mounts".into(), mounts_input);
+    }
     vec![
         tool(
             "create_shell",
@@ -405,16 +500,7 @@ fn tools() -> Vec<Tool> {
              The result lists the shell's packages, limits and network access. A shell is \
              deleted, along with its files, when it hasn't been used for `idle_timeout`.",
             ToolAnnotations::new().read_only(false).destructive(false),
-            json!({
-                "packages": {
-                    "type": "array",
-                    "items": string(),
-                    "maxItems": MAX_REQUESTED,
-                    "description": "nixpkgs attribute names of packages to add, such as `jq`, \
-                                    `nodejs` or `python3Packages.requests`. The first use of a \
-                                    package may take a while, because it has to be downloaded.",
-                },
-            }),
+            create_inputs,
             &[],
             json!({
                 "shell_id": string(),
@@ -439,6 +525,17 @@ fn tools() -> Vec<Tool> {
                 },
                 "idle_timeout": string(),
                 "max_lifetime": string(),
+                "mounts": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": string(),
+                            "path": string(),
+                            "writable": { "type": "boolean" },
+                        },
+                    },
+                },
             }),
         ),
         tool(
@@ -565,6 +662,7 @@ mod tests {
             limits,
             idle_timeout: String::new(),
             max_lifetime: String::new(),
+            mounts: Vec::new(),
         };
         let output = CommandOutput {
             exit_code: None,
@@ -581,7 +679,7 @@ mod tests {
             serde_json::to_value(output).unwrap(),
             json!({ "destroyed": true }),
         ];
-        for (tool, result) in tools().into_iter().zip(results) {
+        for (tool, result) in tools(&BTreeMap::new()).into_iter().zip(results) {
             let schema = tool.output_schema.unwrap();
             assert_eq!(keys(&schema["properties"]), keys(&result), "{}", tool.name);
             if let Some(limits) = result.get("limits") {

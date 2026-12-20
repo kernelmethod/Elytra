@@ -25,7 +25,9 @@ use elytra::{
     environment::{Environment, EnvironmentError, PackageName},
     http::{Server, ServerLimits},
     manager::{Backend, Manager},
-    runtime::{CommandResult, Ending, RuntimeError, SandboxId, ShellCommand, StreamOutput},
+    runtime::{
+        CommandResult, Ending, HostMount, RuntimeError, SandboxId, ShellCommand, StreamOutput,
+    },
 };
 use reqwest::{StatusCode, header};
 use serde_json::{Value, json};
@@ -45,6 +47,8 @@ struct Fake {
     running: Mutex<BTreeSet<String>>,
     /// Commands that were cancelled.
     cancelled: Mutex<Vec<String>>,
+    /// The host directories each sandbox was started with.
+    mounts: Mutex<Vec<Vec<HostMount>>>,
 }
 
 impl Backend for Fake {
@@ -66,8 +70,14 @@ impl Backend for Fake {
         }))
     }
 
-    async fn start(&self, id: &SandboxId, _environment: &Environment) -> Result<(), RuntimeError> {
+    async fn start(
+        &self,
+        id: &SandboxId,
+        _environment: &Environment,
+        mounts: &[HostMount],
+    ) -> Result<(), RuntimeError> {
         self.sandboxes.lock().unwrap().insert(id.clone());
+        self.mounts.lock().unwrap().push(mounts.to_vec());
         Ok(())
     }
 
@@ -641,6 +651,76 @@ async fn mistakes_get_tool_errors() {
         .unwrap();
     let message = messages(&response.text().await.unwrap()).pop().unwrap();
     assert!(message["error"]["code"].is_i64(), "{message}");
+}
+
+#[tokio::test]
+async fn mounts_are_chosen_by_name() {
+    let setup = Setup::new(
+        "[mounts.docs]\nsource = \"/srv/docs\"\ntarget = \"/docs\"\n\
+         [mounts.out]\nsource = \"/srv/out\"\ntarget = \"/workspace/out\"\nwritable = true",
+    )
+    .await;
+    let client = setup.client(&setup.token("laptop"));
+
+    // Clients see the names, targets and access, but never the host's paths.
+    let tools = client.send("tools/list", json!({})).await;
+    let create = &tools["tools"][0];
+    assert_eq!(create["name"], "create_shell");
+    let input = &create["inputSchema"]["properties"]["mounts"];
+    assert_eq!(input["items"]["enum"], json!(["docs", "out"]));
+    let description = input["description"].as_str().unwrap();
+    assert!(
+        description.contains("`out` at /workspace/out (writable)"),
+        "{description}"
+    );
+    assert!(!tools.to_string().contains("/srv"), "{tools}");
+
+    let created = client
+        .call("create_shell", json!({ "mounts": ["out", "docs"] }))
+        .await;
+    assert_eq!(
+        created["mounts"],
+        json!([
+            { "name": "docs", "path": "/docs", "writable": false },
+            { "name": "out", "path": "/workspace/out", "writable": true },
+        ])
+    );
+    assert!(!created.to_string().contains("/srv"), "{created}");
+    let started = setup.fake().mounts.lock().unwrap().clone();
+    let targets: Vec<_> = started[0]
+        .iter()
+        .map(|mount| mount.target.clone())
+        .collect();
+    assert_eq!(
+        targets,
+        [PathBuf::from("/docs"), PathBuf::from("/workspace/out")]
+    );
+
+    // None unless asked for, and only by name.
+    client.create().await;
+    assert_eq!(setup.fake().mounts.lock().unwrap()[1], []);
+    for mounts in [json!(["/srv/docs"]), json!(["nonesuch"])] {
+        let result = client
+            .call("create_shell", json!({ "mounts": mounts }))
+            .await;
+        assert_error(&result, "unknown_mount");
+        assert!(!result.to_string().contains("/srv/out"), "{result}");
+    }
+    assert_eq!(setup.fake().mounts.lock().unwrap().len(), 2);
+
+    // Without mounts, clients aren't told about them.
+    let setup = Setup::new("").await;
+    let client = setup.client(&setup.token("laptop"));
+    let tools = client.send("tools/list", json!({})).await;
+    assert!(
+        tools["tools"][0]["inputSchema"]["properties"]
+            .get("mounts")
+            .is_none()
+    );
+    let result = client
+        .call("create_shell", json!({ "mounts": ["docs"] }))
+        .await;
+    assert_error(&result, "unknown_mount");
 }
 
 #[tokio::test]

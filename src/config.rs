@@ -317,15 +317,51 @@ impl Config {
             "network.mode = \"proxy\" can't be combined with mounts",
         )?;
         for (name, mount) in &self.mounts {
+            ensure(
+                is_mount_name(name),
+                &format!(
+                    "mounts.{name}: a name must have 1 to 64 letters, digits, `_` and `-`, \
+                     and not start with `-`"
+                ),
+            )?;
             for (key, path) in [("source", &mount.source), ("target", &mount.target)] {
                 ensure(
                     path.is_absolute() && !path.components().any(|c| c == Component::ParentDir),
                     &format!("mounts.{name}.{key} must be an absolute path without `..`"),
                 )?;
             }
+            ensure(
+                !RESERVED_TARGETS
+                    .iter()
+                    .any(|reserved| mount.target.starts_with(reserved))
+                    && mount.target != Path::new("/"),
+                &format!(
+                    "mounts.{name}.target can't be `/` or in {}, which Elytra needs",
+                    RESERVED_TARGETS.join(", ")
+                ),
+            )?;
+            for (other, other_mount) in &self.mounts {
+                ensure(
+                    other == name || !mount.target.starts_with(&other_mount.target),
+                    &format!("mounts.{name}.target is inside mounts.{other}.target"),
+                )?;
+            }
         }
         Ok(())
     }
+}
+
+/// Where mounts would hide what sandboxes need, or what the shell relies on.
+const RESERVED_TARGETS: [&str; 8] = [
+    "/bin", "/dev", "/etc", "/nix", "/proc", "/run", "/sys", "/usr",
+];
+
+fn is_mount_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
 /// Accepts a host name or address, with an optional port, and nothing else.
@@ -581,6 +617,37 @@ mod tests {
             "[network]\nmode = \"proxy\"\n[mounts.a]\nsource = \"/a\"\ntarget = \"/b\"",
             "can't be combined with mounts",
         );
+        for target in [
+            "/",
+            "/nix",
+            "/nix/store/x",
+            "/proc/self",
+            "/run/elytra",
+            "/etc",
+            "/dev",
+        ] {
+            assert_rejected(
+                &format!("[mounts.a]\nsource = \"/a\"\ntarget = \"{target}\""),
+                "mounts.a.target can't be `/` or in",
+            );
+        }
+        for name in ["\"-a\"", "\"a.b\"", "\"a b\"", "\"\""] {
+            assert_rejected(
+                &format!("[mounts.{name}]\nsource = \"/a\"\ntarget = \"/b\""),
+                "a name must have 1 to 64",
+            );
+        }
+        assert_rejected(
+            "[mounts.a]\nsource = \"/a\"\ntarget = \"/b\"\n\
+             [mounts.b]\nsource = \"/c\"\ntarget = \"/b/c\"",
+            "mounts.b.target is inside mounts.a.target",
+        );
+        // Elsewhere, including in the working directory, is fine.
+        load(
+            "[mounts.a]\nsource = \"/a\"\ntarget = \"/workspace/a\"\n\
+             [mounts.b]\nsource = \"/a\"\ntarget = \"/srv\"\nwritable = true",
+        )
+        .unwrap();
     }
 
     #[test]

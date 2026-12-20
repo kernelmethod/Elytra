@@ -24,7 +24,7 @@ use std::{
 
 use elytra::{
     environment::Environment,
-    runtime::{ContainerStatus, SandboxId},
+    runtime::{ContainerStatus, HostMount, SandboxId},
 };
 
 use common::{
@@ -147,6 +147,75 @@ async fn the_host_is_out_of_reach() {
     }
 
     fixture.runtime.destroy(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn host_mounts_are_confined() {
+    let Some(fixture) = Fixture::new(&["python3"]).await else {
+        return;
+    };
+    let host = tempfile::tempdir().unwrap();
+    let (read_only, writable) = (host.path().join("ro"), host.path().join("rw"));
+    fs::create_dir(&read_only).unwrap();
+    fs::create_dir(&writable).unwrap();
+    fs::write(read_only.join("hello"), "hi\n").unwrap();
+    // Links that lead out of the mount, on the host.
+    let secret = host.path().join("secret");
+    fs::write(&secret, "secret\n").unwrap();
+    std::os::unix::fs::symlink("../secret", read_only.join("relative")).unwrap();
+    std::os::unix::fs::symlink(&secret, read_only.join("absolute")).unwrap();
+    // A service on the host, in a mounted directory.
+    let _socket = std::os::unix::net::UnixListener::bind(read_only.join("socket")).unwrap();
+
+    let id = fixture
+        .start_with(&[
+            HostMount {
+                source: read_only.clone(),
+                target: "/data".into(),
+                writable: false,
+            },
+            HostMount {
+                source: writable.clone(),
+                target: "/workspace/out".into(),
+                writable: true,
+            },
+        ])
+        .await;
+
+    let output = fixture.bash(&id, "cat /data/hello").await;
+    assert_eq!(Fixture::check(&output), "hi");
+    for script in [
+        "touch /data/new",
+        "rm /data/hello",
+        "cat /data/relative",
+        "cat /data/absolute",
+    ] {
+        let output = fixture.bash(&id, script).await;
+        assert!(!output.status.success(), "{script}: {output:?}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("secret"));
+    }
+    let connect = "import socket; s = socket.socket(socket.AF_UNIX); s.connect('/data/socket')";
+    let output = fixture
+        .bash(&id, &format!("python3 -c \"{connect}\""))
+        .await;
+    assert!(!output.status.success(), "{output:?}");
+
+    let output = fixture
+        .bash(
+            &id,
+            "echo out > /workspace/out/file && cat /workspace/out/file",
+        )
+        .await;
+    assert_eq!(Fixture::check(&output), "out");
+    assert_eq!(fs::read_to_string(writable.join("file")).unwrap(), "out\n");
+    let owner = std::os::unix::fs::MetadataExt::uid(&fs::metadata(writable.join("file")).unwrap());
+    assert_eq!(owner, rustix::process::getuid().as_raw());
+    assert_eq!(fs::read_dir(&read_only).unwrap().count(), 4);
+
+    // The host's files stay when the sandbox goes.
+    fixture.runtime.destroy(&id).await.unwrap();
+    assert_eq!(fs::read_to_string(writable.join("file")).unwrap(), "out\n");
+    assert_eq!(fs::read_to_string(read_only.join("hello")).unwrap(), "hi\n");
 }
 
 #[tokio::test]
@@ -391,7 +460,7 @@ async fn failed_starts_leave_nothing_behind() {
         (&fixture.runtime, &broken_path),
     ] {
         let error = runtime
-            .start(&SandboxId::random(), environment)
+            .start(&SandboxId::random(), environment, &[])
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "couldn't start the sandbox");
@@ -407,7 +476,7 @@ async fn abandoned_starts_are_cleaned_up() {
         return;
     };
     let id = SandboxId::random();
-    let start = fixture.runtime.start(&id, &fixture.environment);
+    let start = fixture.runtime.start(&id, &fixture.environment, &[]);
     let result = tokio::time::timeout(Duration::from_millis(20), start).await;
     assert!(result.is_err(), "starting should take longer than that");
     assert_eq!(fixture.leftover_files().len(), 1);
@@ -459,7 +528,10 @@ async fn leftovers_include_unfinished_starts() {
         fixture.runtime.destroy_leftovers().await.unwrap();
         assert_eq!(host_processes(state, None), BTreeSet::new());
     };
-    let (result, ()) = tokio::join!(stuck.start(&unfinished, &fixture.environment), clean_up);
+    let (result, ()) = tokio::join!(
+        stuck.start(&unfinished, &fixture.environment, &[]),
+        clean_up
+    );
     assert!(result.is_err());
 
     assert_eq!(fixture.runtime.list().await.unwrap(), []);

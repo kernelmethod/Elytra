@@ -153,7 +153,7 @@ Successful results include structured content and an equivalent text block.
 | `packages` | string array, optional | nixpkgs attribute names, such as `jq` or `python3Packages.requests`, added to the base set |
 | `mounts` | string array, optional | Names of mounts defined by the operator. Host paths are never accepted |
 
-Returns `shell_id`, `workdir`, `packages`, `network`, `limits` and `idle_timeout`. Reporting these lets the LLM plan around them.
+Returns `shell_id`, `workdir`, `packages`, `network`, `limits`, `idle_timeout`, `max_lifetime` and `mounts`, with each mount's name, path in the sandbox and access. Reporting these lets the LLM plan around them. The `mounts` input appears only if the operator defined mounts, and lists them, so that the LLM knows what it can ask for.
 
 The first use of a package set may take a while because packages are downloaded. The server sends progress notifications when the client asks for them, every 5 seconds. `shell` does the same for long commands, which lets clients that reset their timeout on progress wait for them.
 
@@ -325,7 +325,9 @@ Systrap needs no special hardware access. KVM is a configuration option.
 
 `/workspace` is the initial working directory and is part of the overlay. Its contents count toward the disk limit and are deleted with the shell. By default, no host directory is visible.
 
-Operators can define named mounts in the configuration, each read-only unless marked writable. A client can request a mount by name but can't choose a path. Writable mounts bypass the overlay's disk limit, so the documentation must say so.
+Operators can define named mounts in the configuration, each read-only unless marked writable. A client can request a mount by name but can't choose a path, and never sees the host's path. Each one is a bind mount in the OCI bundle, with `nosuid` and `nodev`. Writable mounts bypass the overlay's disk limit, and files written there belong to the daemon's user on the host.
+
+Targets can't be `/` or in `/bin`, `/dev`, `/etc`, `/nix`, `/proc`, `/run`, `/sys` or `/usr`, which the sandbox and the shell need, and can't be inside each other. The daemon refuses to start if a source isn't a directory it can use. gVisor resolves symbolic links in a mount inside the sandbox, so a link can't lead to a host file outside it, and with no `--host-uds` the sandbox can't connect to a Unix socket in it. An integration test checks both.
 
 `--overlay2=all:…` must not be used: it applies to these mounts too, and silently discards writes meant for the host.
 
@@ -663,7 +665,7 @@ Authentication goes in with the listener. No commit should serve tools without i
 
 These don't depend on each other:
 
-- Named host mounts.
+- Named host mounts. *Done.*
 - The egress proxy, with tests for rebinding, redirects and special-use addresses.
 - KVM platform support, with a benchmark comparing it to systrap.
 - OAuth, if a client that needs it has to be supported.

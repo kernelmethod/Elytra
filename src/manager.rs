@@ -20,7 +20,7 @@ use tokio::{
 use crate::{
     config::{Limits, Sandbox},
     environment::{Environment, EnvironmentBuilder, EnvironmentError, PackageName},
-    runtime::{CommandResult, Runtime, RuntimeError, SandboxId, ShellCommand},
+    runtime::{CommandResult, HostMount, Runtime, RuntimeError, SandboxId, ShellCommand},
 };
 
 /// How long a request waits for a shell to be gone. This continues in the
@@ -42,6 +42,7 @@ pub trait Backend: Send + Sync + 'static {
         &self,
         id: &SandboxId,
         environment: &Environment,
+        mounts: &[HostMount],
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
     /// Runs a command until it ends or `cancelled` completes. The future is
@@ -72,8 +73,13 @@ impl Backend for SandboxBackend {
         self.environments.get(packages).await
     }
 
-    async fn start(&self, id: &SandboxId, environment: &Environment) -> Result<(), RuntimeError> {
-        self.runtime.start(id, environment).await
+    async fn start(
+        &self,
+        id: &SandboxId,
+        environment: &Environment,
+        mounts: &[HostMount],
+    ) -> Result<(), RuntimeError> {
+        self.runtime.start(id, environment, mounts).await
     }
 
     async fn run(
@@ -320,20 +326,25 @@ impl<B: Backend> Manager<B> {
         }))
     }
 
-    /// Creates a shell that has the packages' tools, besides the usual ones.
+    /// Creates a shell that has the packages' tools, besides the usual ones,
+    /// and the host directories.
     ///
     /// If the future is dropped, so is the shell.
     pub async fn create(
         &self,
         client: &ClientId,
         packages: &[PackageName],
+        mounts: &[HostMount],
     ) -> Result<SandboxId, ManagerError> {
         let (shell, turn) = self.reserve(client)?;
         let (mut sender, receiver) = oneshot::channel();
         let manager = self.clone();
         let packages = packages.to_vec();
+        let mounts = mounts.to_vec();
         tokio::spawn(async move {
-            let result = manager.set_up(&shell, &packages, sender.closed()).await;
+            let result = manager
+                .set_up(&shell, &packages, &mounts, sender.closed())
+                .await;
             drop(turn);
             let result = match result {
                 Ok(()) => Ok(shell.id.clone()),
@@ -522,6 +533,7 @@ impl<B: Backend> Manager<B> {
         &self,
         shell: &Shell,
         packages: &[PackageName],
+        mounts: &[HostMount],
         abandoned: impl Future<Output = ()>,
     ) -> Result<(), ManagerError> {
         // Downloading packages may take minutes, so don't insist on finishing.
@@ -533,7 +545,10 @@ impl<B: Backend> Manager<B> {
                 environment.map_err(ManagerError::Environment)?
             }
         };
-        self.0.backend.start(&shell.id, &environment).await?;
+        self.0
+            .backend
+            .start(&shell.id, &environment, mounts)
+            .await?;
 
         let mut registry = self.0.registry();
         let phase = *shell.phase.borrow();

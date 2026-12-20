@@ -31,6 +31,15 @@ pub(super) const AWAIT_INIT: &str = "until [ -e /run/elytra/ready ]; do sleep 0.
 /// Identifies the processes that a call started, as an environment variable.
 pub(super) const MARKER: &str = "ELYTRA_CALL";
 
+/// A host directory that the operator lets sandboxes use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostMount {
+    pub source: PathBuf,
+    /// An absolute path in the sandbox.
+    pub target: PathBuf,
+    pub writable: bool,
+}
+
 /// The part of the OCI runtime specification that Elytra uses.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,7 +88,7 @@ struct Root {
 
 #[derive(Debug, Serialize)]
 struct Mount {
-    destination: &'static str,
+    destination: PathBuf,
     #[serde(rename = "type")]
     kind: &'static str,
     source: PathBuf,
@@ -134,7 +143,38 @@ impl Process {
 }
 
 impl Spec {
-    fn new(environment: &Environment) -> Self {
+    fn new(environment: &Environment, host_mounts: &[HostMount]) -> Self {
+        let mut mounts = vec![
+            Mount {
+                destination: "/proc".into(),
+                kind: "proc",
+                source: "proc".into(),
+                options: &["nosuid", "nodev", "noexec"],
+            },
+            Mount {
+                destination: "/dev".into(),
+                kind: "tmpfs",
+                source: "tmpfs".into(),
+                options: &["nosuid"],
+            },
+            Mount {
+                destination: "/nix/store".into(),
+                kind: "bind",
+                source: environment.view.clone(),
+                options: &["rbind", "ro", "nosuid", "nodev"],
+            },
+        ];
+        // The overlay is only for the root, so writes reach the host.
+        mounts.extend(host_mounts.iter().map(|mount| Mount {
+            destination: mount.target.clone(),
+            kind: "bind",
+            source: mount.source.clone(),
+            options: if mount.writable {
+                &["rbind", "rw", "nosuid", "nodev"]
+            } else {
+                &["rbind", "ro", "nosuid", "nodev"]
+            },
+        }));
         Self {
             oci_version: "1.2.1",
             process: Process::new(environment, &["-c", INIT], WORKDIR),
@@ -144,26 +184,7 @@ impl Spec {
                 readonly: false,
             },
             hostname: "elytra",
-            mounts: vec![
-                Mount {
-                    destination: "/proc",
-                    kind: "proc",
-                    source: "proc".into(),
-                    options: &["nosuid", "nodev", "noexec"],
-                },
-                Mount {
-                    destination: "/dev",
-                    kind: "tmpfs",
-                    source: "tmpfs".into(),
-                    options: &["nosuid"],
-                },
-                Mount {
-                    destination: "/nix/store",
-                    kind: "bind",
-                    source: environment.view.clone(),
-                    options: &["rbind", "ro", "nosuid", "nodev"],
-                },
-            ],
+            mounts,
             linux: Linux {
                 // The network namespace prevents any use of the host's network.
                 namespaces: ["pid", "network", "ipc", "uts", "mount"]
@@ -175,11 +196,25 @@ impl Spec {
 }
 
 /// Writes a bundle to `directory`, which must not exist yet.
-pub(super) fn create(directory: &Path, environment: &Environment) -> io::Result<()> {
+pub(super) fn create(
+    directory: &Path,
+    environment: &Environment,
+    mounts: &[HostMount],
+) -> io::Result<()> {
     create_private_directory(directory)?;
-    let spec = serde_json::to_vec_pretty(&Spec::new(environment))?;
+    let spec = serde_json::to_vec_pretty(&Spec::new(environment, mounts))?;
     fs::write(directory.join("config.json"), spec)?;
-    create_root(&directory.join("rootfs"), environment)
+    let root = directory.join("rootfs");
+    create_root(&root, environment)?;
+    // The configuration only allows absolute targets without `..`.
+    for mount in mounts {
+        let relative = mount
+            .target
+            .strip_prefix("/")
+            .unwrap_or(mount.target.as_path());
+        fs::create_dir_all(root.join(relative))?;
+    }
+    Ok(())
 }
 
 fn create_root(root: &Path, environment: &Environment) -> io::Result<()> {
@@ -237,7 +272,7 @@ mod tests {
     fn config_has_the_settings_that_matter() {
         let dir = tempfile::tempdir().unwrap();
         let bundle = dir.path().join("bundle");
-        create(&bundle, &environment()).unwrap();
+        create(&bundle, &environment(), &[]).unwrap();
         let config = fs::read(bundle.join("config.json")).unwrap();
         let config: Value = serde_json::from_slice(&config).unwrap();
 
@@ -278,8 +313,50 @@ mod tests {
     }
 
     #[test]
+    fn host_mounts_are_bound_as_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        let mounts = [
+            HostMount {
+                source: "/srv/docs".into(),
+                target: "/docs".into(),
+                writable: false,
+            },
+            HostMount {
+                source: "/srv/out".into(),
+                target: "/workspace/out".into(),
+                writable: true,
+            },
+        ];
+        create(&bundle, &environment(), &mounts).unwrap();
+        let config: Value =
+            serde_json::from_slice(&fs::read(bundle.join("config.json")).unwrap()).unwrap();
+        let mounts = config["mounts"].as_array().unwrap();
+        assert_eq!(
+            &mounts[3..],
+            [
+                json!({
+                    "destination": "/docs",
+                    "type": "bind",
+                    "source": "/srv/docs",
+                    "options": ["rbind", "ro", "nosuid", "nodev"],
+                }),
+                json!({
+                    "destination": "/workspace/out",
+                    "type": "bind",
+                    "source": "/srv/out",
+                    "options": ["rbind", "rw", "nosuid", "nodev"],
+                }),
+            ]
+        );
+        for target in ["docs", "workspace/out"] {
+            assert!(bundle.join("rootfs").join(target).is_dir(), "{target}");
+        }
+    }
+
+    #[test]
     fn environment_variables_are_a_fixed_list() {
-        let names: Vec<_> = Spec::new(&environment())
+        let names: Vec<_> = Spec::new(&environment(), &[])
             .process
             .env
             .iter()

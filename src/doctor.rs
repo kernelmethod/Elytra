@@ -57,6 +57,9 @@ pub fn run(config: &Config, launcher: &Path) -> Vec<Check> {
     if config.sandbox.platform == Platform::Kvm {
         checks.push(kvm());
     }
+    if !config.mounts.is_empty() {
+        checks.push(mounts(config));
+    }
     checks.extend([
         cgroups(config.limits.enforcement),
         state_directory(config.daemon.state_dir.as_deref()),
@@ -64,6 +67,25 @@ pub fn run(config: &Config, launcher: &Path) -> Vec<Check> {
         tokens(config),
     ]);
     checks
+}
+
+fn mounts(config: &Config) -> Check {
+    const NAME: &str = "mounts";
+    for (name, mount) in &config.mounts {
+        let source = mount.source.display();
+        match fs::read_dir(&mount.source) {
+            Ok(_) => {}
+            Err(error) => {
+                let message = format!("mounts.{name}.source {source} can't be used: {error}");
+                return check(NAME, Outcome::Failure, message);
+            }
+        }
+    }
+    check(
+        NAME,
+        Outcome::Ok,
+        "every source is a directory this user can read",
+    )
 }
 
 fn nix() -> Check {
