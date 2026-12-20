@@ -49,7 +49,7 @@ The host kernel, Nix daemon, `runsc`, the pinned nixpkgs, the operator's configu
 Residual risks:
 
 - A gVisor escape gives the attacker the daemon user's privileges. Operators should run the daemon as a dedicated user.
-- With the proxy enabled, data can be sent to any allowlisted host. The proxy checks the name in `CONNECT`, not the one inside the TLS connection, so a service that hosts other names at the same addresses, as content delivery networks do, can be reached through an allowlisted name.
+- With the proxy enabled, data can be sent to any allowlisted host, and with `*` to any host on the internet. The proxy checks the name in `CONNECT`, not the one inside the TLS connection, so a service that hosts other names at the same addresses, as content delivery networks do, can be reached through an allowlisted name.
 - Package downloads use host disk space and bandwidth.
 - A token gives full use of the tools. MCP clients often keep tokens in plain-text configuration, and anything that can read that file can use the server as that client.
 - Loopback traffic isn't encrypted. If the daemon isn't running, another local user could listen on its port and collect tokens from clients that connect. On shared machines, use systemd socket activation so the port is always held.
@@ -462,7 +462,7 @@ In `proxy` mode the sandbox still has no network interface besides loopback:
 
 1. The daemon listens on a Unix socket in the sandbox's `proxy/` directory, which is mounted read-only at `/run/elytra/proxy`. `runsc run` gets `--host-uds=open` so the sandbox can connect. The socket is bound through a descriptor of its directory, because socket paths are limited to about 100 bytes and the state directory's path may be long.
 2. A forwarder in the sandbox, `socat`, listens on `127.0.0.1:3128` and relays to that socket. Process 1 starts it, restarts it if it stops, and lets commands in once it listens. `socat` is added to the packages of every shell in this mode, and listed in them. The proxy environment variables, in upper and lower case, point to the forwarder, and `NO_PROXY` covers the loopback names.
-3. The proxy accepts only `CONNECT` requests to port 443 of allowlisted host names. Addresses aren't accepted, in the request or in the allowlist. `*.example.com` allows the names under `example.com`, but not `example.com` itself. Plain HTTP requests get `405`, so the proxy never fetches anything itself.
+3. The proxy accepts only `CONNECT` requests to port 443 of allowlisted host names. Addresses aren't accepted, in the request or in the allowlist. `*.example.com` allows the names under `example.com`, but not `example.com` itself. `*` on its own allows every name, for operators who want sandboxes to reach the internet; the address checks below still apply, so it doesn't open local services, the LAN or a VPN. Plain HTTP requests get `405`, so the proxy never fetches anything itself.
 4. The proxy resolves each name once, refuses it if any of its addresses is private, loopback, link-local, shared, documentation, multicast or otherwise special-use, and connects only to addresses it checked. This prevents DNS rebinding. IPv4-mapped IPv6 addresses are checked as IPv4, and only global unicast IPv6 addresses are allowed, which rules out NAT64 and 6to4 prefixes that embed an IPv4 address.
 5. It never looks inside a tunnel, so a redirect to another host takes a new `CONNECT`, which is checked like any other.
 6. Each sandbox may have 32 tunnels at once. Destroying the sandbox closes its socket and its tunnels. Every request is logged, without its contents.
@@ -518,7 +518,7 @@ keep_unused = "7d"          # how long to keep an environment that no shell uses
 
 [network]
 mode = "none"               # or "proxy"
-allow_hosts = []
+allow_hosts = []            # "*" for every host
 
 [mounts.example]
 source = "/path/to/project"
@@ -587,6 +587,7 @@ Security tests must each show that an attack fails. Tests are named by file and 
 | Find a token in the logs, at any log level | `http::tokens_are_never_logged`, `mcp::a_client_can_come_back_to_its_shell` |
 | Reach the daemon's own port from inside a sandbox | `mcp::sandboxes_reach_neither_the_daemon_nor_its_environment` with no network, and `mcp::the_proxy_reaches_only_allowed_hosts` with the proxy |
 | Use the proxy to reach a non-allowlisted host, a special-use address, another port, or plain HTTP | `mcp::the_proxy_reaches_only_allowed_hosts`, and the unit tests in `proxy::tests` |
+| Use an allowlist of `*` to reach a special-use address or another port | `proxy::tests::a_star_still_refuses_special_use_addresses_and_other_ports` |
 | Rebind an allowlisted name to a local address after the proxy checked it | `proxy::tests::names_are_resolved_once_and_the_checked_address_is_used`, `proxy::tests::names_with_special_use_addresses_are_refused` |
 | Use a redirect from an allowlisted host to reach another one | `proxy::tests::redirects_are_not_followed` |
 | Pass Nix syntax, path traversal and leading dashes as package names | `environment::rejects_anything_else`, the property test `environment::anything_accepted_is_a_plain_attribute_path`, `environment::rejects_unusable_packages` |

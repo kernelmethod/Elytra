@@ -102,6 +102,15 @@ fn allowlists_match_names_and_subdomains() {
 }
 
 #[test]
+fn a_star_allows_every_name() {
+    let list = allowlist(&["*"]);
+    for name in ["example.com", "files.pypi.org", "localhost", "a"] {
+        assert!(list.allows(name), "{name}");
+    }
+    assert!(!allowlist(&["example.com"]).allows("other.example"));
+}
+
+#[test]
 fn host_names_are_checked() {
     for name in [
         "example.com",
@@ -255,6 +264,30 @@ async fn names_with_special_use_addresses_are_refused() {
         );
     }
     assert_eq!(resolutions.lookups.load(Ordering::SeqCst), 3);
+}
+
+/// `*` lets every name through to the address checks, but not past them, and
+/// not to other ports or to addresses.
+#[tokio::test]
+async fn a_star_still_refuses_special_use_addresses_and_other_ports() {
+    let private = SocketAddr::from(([10, 0, 0, 1], 443));
+    let shared = SocketAddr::from(([100, 100, 100, 100], 443));
+    let (proxy, resolutions) = proxy(&["*"], vec![vec![private], vec![shared]]);
+    for (text, status) in [
+        ("CONNECT anything.test:443 HTTP/1.1\r\n\r\n", "403"),
+        ("CONNECT localhost:443 HTTP/1.1\r\n\r\n", "403"),
+        ("CONNECT anything.test:80 HTTP/1.1\r\n\r\n", "403"),
+        ("CONNECT 127.0.0.1:443 HTTP/1.1\r\n\r\n", "403"),
+        ("CONNECT [::1]:443 HTTP/1.1\r\n\r\n", "403"),
+    ] {
+        let response = refused(&proxy, text).await;
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{text:?}: {response}"
+        );
+    }
+    // Only the two names on port 443 were looked up, and both were refused.
+    assert_eq!(resolutions.lookups.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

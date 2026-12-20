@@ -169,7 +169,7 @@ keep_unused = "7d"          # how long to keep an environment no shell uses
 
 [network]
 mode = "none"               # or "proxy"
-allow_hosts = []            # for the proxy
+allow_hosts = []            # for the proxy; "*" for every host
 ```
 
 A sandbox that exceeds its memory or task limit is stopped with its files, and the client is told which limit it hit. The limits are ceilings, not reservations: size `max_sandboxes` for the host.
@@ -186,7 +186,7 @@ mode = "proxy"
 allow_hosts = ["github.com", "*.githubusercontent.com", "pypi.org", "files.pythonhosted.org"]
 ```
 
-`HTTPS_PROXY` and its relatives point to a forwarder in the sandbox, which relays to a proxy in the daemon. The proxy only makes HTTPS tunnels, with `CONNECT`, to port 443 of the listed names. `*.example.com` covers the names under `example.com` but not `example.com` itself. It refuses names that resolve to private, loopback or other special-use addresses, and connects to the address it checked, so DNS rebinding can't reach local services. Programs that ignore the proxy variables have no network.
+`HTTPS_PROXY` and its relatives point to a forwarder in the sandbox, which relays to a proxy in the daemon. The proxy only makes HTTPS tunnels, with `CONNECT`, to port 443 of the listed names. `*.example.com` covers the names under `example.com` but not `example.com` itself, and `*` covers every name, so that sandboxes can reach any HTTPS site on the internet. It refuses names that resolve to private, loopback or other special-use addresses, and connects to the address it checked, so DNS rebinding can't reach local services. Programs that ignore the proxy variables have no network.
 
 The proxy can't be combined with host directories. Every shell gets `socat`, which is the forwarder.
 
@@ -218,7 +218,7 @@ What Elytra doesn't protect against:
 - **Requests with the same token aren't isolated from each other**, apart from shell IDs being secret. Clients that mustn't share shells need their own tokens.
 - **Loopback traffic isn't encrypted.** If the daemon isn't running and nothing holds its port, another local user can listen on it and collect tokens from clients that connect. Socket activation, as in the NixOS module, keeps the port held.
 - **Code in a sandbox can change that sandbox's saved state**, such as its variables and working directory. This only affects that sandbox, and Elytra never interprets the state.
-- **With the proxy, data can be sent to any allowed host.** The proxy checks the name a tunnel is opened to, not the name inside TLS, so a content delivery network that serves an allowed name may serve others at the same addresses.
+- **With the proxy, data can be sent to any allowed host**, which with `*` is any HTTPS site. The proxy checks the name a tunnel is opened to, not the name inside TLS, so a content delivery network that serves an allowed name may serve others at the same addresses.
 - **Package downloads use the host's disk and bandwidth**, and any client can ask for any package in nixpkgs unless `packages.policy` says otherwise.
 - **Limits include gVisor's own use**, so a sandbox has a little less than its memory limit, and its task limit only approximates the number of processes in it.
 

@@ -518,7 +518,8 @@ fn tools(mounts: &BTreeMap<String, HostMount>) -> Vec<Tool> {
                     "type": "array",
                     "items": string(),
                     "description": "Hosts reachable with HTTPS through the proxy; \
-                                    `*.example.com` stands for the names under example.com",
+                                    `*.example.com` stands for the names under example.com, \
+                                    and `*` for every host on the public internet",
                 },
                 "limits": {
                     "type": "object",

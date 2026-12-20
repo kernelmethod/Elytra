@@ -2,7 +2,7 @@
 //!
 //! Each sandbox gets a Unix socket, which a forwarder in the sandbox relays
 //! `127.0.0.1:3128` to. The proxy accepts only `CONNECT` to port 443 of
-//! allowlisted host names. It resolves each name once, refuses it if any of its
+//! allowlisted host names, or of any name if the allowlist is `*`. It resolves each name once, refuses it if any of its
 //! addresses is a special-use one, and connects to an address it checked, so DNS
 //! rebinding can't send it anywhere else. It never looks inside a tunnel, so it
 //! can't be made to follow a redirect.
@@ -66,36 +66,52 @@ struct Inner {
 /// The host names that tunnels may go to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Allowlist {
+    /// From `*`: every name, as long as its addresses are public.
+    any: bool,
     exact: BTreeSet<String>,
     /// Suffixes such as `.example.com`, from `*.example.com`.
     subdomains: BTreeSet<String>,
 }
 
 impl Allowlist {
-    /// Takes names such as `example.com`, or `*.example.com` for every name
-    /// under it. The configuration has checked them already.
+    /// Takes names such as `example.com`, `*.example.com` for every name
+    /// under it, or `*` for every name. The configuration has checked them
+    /// already.
     pub fn new(entries: &[String]) -> Self {
+        let mut any = false;
         let mut exact = BTreeSet::new();
         let mut subdomains = BTreeSet::new();
         for entry in entries {
             let entry = normalise(entry);
+            if entry == ANY_HOST {
+                any = true;
+                continue;
+            }
             match entry.strip_prefix('*') {
                 Some(suffix) => subdomains.insert(suffix.to_owned()),
                 None => exact.insert(entry),
             };
         }
-        Self { exact, subdomains }
+        Self {
+            any,
+            exact,
+            subdomains,
+        }
     }
 
     /// Takes a name that [`normalise`] returned.
     fn allows(&self, host: &str) -> bool {
-        self.exact.contains(host)
+        self.any
+            || self.exact.contains(host)
             || self
                 .subdomains
                 .iter()
                 .any(|suffix| host.len() > suffix.len() && host.ends_with(suffix.as_str()))
     }
 }
+
+/// The allowlist entry for every host name.
+pub const ANY_HOST: &str = "*";
 
 /// Lower case, without the dot that can end a fully qualified name.
 fn normalise(host: &str) -> String {

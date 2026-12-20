@@ -339,10 +339,11 @@ impl Config {
         }
         for host in &self.network.allow_hosts {
             ensure(
-                crate::proxy::is_host_name(host, true),
+                host == crate::proxy::ANY_HOST || crate::proxy::is_host_name(host, true),
                 &format!(
                     "network.allow_hosts: `{host}` must be a host name, such as \"example.com\", \
-                     or \"*.example.com\" for the names under it; addresses aren't allowed"
+                     \"*.example.com\" for the names under it, or \"*\" for every name; \
+                     addresses aren't allowed"
                 ),
             )?;
         }
@@ -642,7 +643,8 @@ mod tests {
             "[::1]",
             "https://a.example",
             "a.example:443",
-            "*",
+            "**",
+            "*.",
             "a.*.example",
         ] {
             assert_rejected(
@@ -652,6 +654,7 @@ mod tests {
         }
         load("[network]\nmode = \"proxy\"\nallow_hosts = [\"a.example\", \"*.b.example\"]")
             .unwrap();
+        load("[network]\nmode = \"proxy\"\nallow_hosts = [\"*\"]").unwrap();
     }
 
     #[test]
