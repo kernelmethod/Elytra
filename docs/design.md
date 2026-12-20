@@ -2,7 +2,7 @@
 
 Elytra is an MCP server that gives an LLM a shell inside a gVisor sandbox whose tools come from Nix. A background daemon creates and manages the sandboxes, and serves MCP over HTTP to clients that present a valid token.
 
-Status: draft. No code exists yet. Behaviour marked *verified* was checked with a throwaway prototype; [Verification status](#verification-status) lists what was and wasn't.
+Status: draft. Steps 1 and 2 of the [implementation plan](#implementation-plan) are done. Behaviour marked *verified* was checked with a throwaway prototype; [Verification status](#verification-status) lists what was and wasn't.
 
 ## Goals
 
@@ -356,30 +356,33 @@ Deleting sandbox directories must not follow symlinks.
 Package names are checked against a strict pattern and length limit, then passed as JSON data to a fixed expression that ships with Elytra:
 
 ```nix
-{ nixpkgs, names }:
+{ nixpkgs, system, names }:
 let
-  pkgs = import nixpkgs { config = { }; overlays = [ ]; };
+  pkgs = import nixpkgs { inherit system; config = { }; overlays = [ ]; };
   inherit (pkgs) lib;
-  find = name:
-    lib.attrByPath (lib.splitString "." name) (throw "unknown package: ${name}") pkgs;
+  find = name: lib.attrByPath (lib.splitString "." name) null pkgs;
   selected = map find (builtins.fromJSON names);
-in {
-  packages = selected;
-  env = pkgs.buildEnv { name = "elytra-env"; paths = selected; };
-}
+in
+pkgs.buildEnv { name = "elytra-env"; paths = selected; }
 ```
 
-Setting `config` and `overlays` explicitly stops the user's own nixpkgs configuration from changing the result. The final expression must also check that each selected value is a derivation.
+This is a simplified version of `nix/environment.nix`, which also:
 
-`nixpkgs` is the source pinned in Elytra's `flake.lock`, and its store path is compiled into the binary. The same names and Elytra version always give the same environment.
+- Reports, for each name, whether it is unknown, isn't a package, or is refused by nixpkgs, for example for an unfree license.
+- Returns each package's output paths, which the build steps need.
+- Adds the interpreter and the modules that a Python package imports, and copies the interpreter instead of linking it, because Python looks for modules next to its real executable. Without this, `python3Packages.requests` would install but not import.
+
+Setting `config` and `overlays` explicitly stops the user's own nixpkgs configuration from changing the result. The expression is evaluated with `restrict-eval`, so it can't read environment variables or files outside nixpkgs, and with import-from-derivation disabled, so evaluation can't start a build.
+
+`nixpkgs` is the source pinned in Elytra's `flake.lock`, and its store path is compiled into the binary. So is the path of the Nix commands, whose output Elytra has to interpret. The same names and Elytra version always give the same environment.
 
 The base set is `bash`, `coreutils`, `findutils`, `gnugrep`, `gnused`, `gawk`, `procps`, `gnutar`, `gzip` and `cacert`. The wrapper and kill sequence rely on `bash` and `coreutils`, so operators can add to the set but not remove from it.
 
 ### Build steps
 
 1. Sort and deduplicate the names. Hash them with the nixpkgs path and base set. If that environment exists, reuse it.
-2. Realise `packages` with `--max-jobs 0`, so packages may be **downloaded but not built**. This stops a request from starting a long compile. A package missing from the cache returns `package_not_cached`, which names the package so the LLM can choose another. Allowing builds could be added later as an operator setting.
-3. Build `env`, which only creates symlinks and must run locally.
+2. Realise the packages by **output path**, so they may be downloaded but not built: Nix can substitute an output path but doesn't know how to build one. This stops a request from starting a long compile. A package missing from the cache returns `package_not_cached`, which names the package so the LLM can choose another. Allowing builds could be added later as an operator setting.
+3. Build the environment, which only creates symlinks and must run locally. Its other inputs are fixed tools from the pinned nixpkgs, so a request can't add anything to build. Packages that contain the same file, such as `gcc` and `clang`, can't be combined, and the error names the file.
 4. Register `envs/<hash>/root` as a GC root. Without it, a garbage collection could delete tools from a running sandbox.
 5. Save the closure from `nix-store --query --requisites` and create the mount points.
 
@@ -473,10 +476,12 @@ elytra/
 ├── Cargo.toml
 ├── nix/
 │   ├── environment.nix     the fixed package expression
+│   ├── package.nix         the Elytra package
 │   ├── module.nix          NixOS module
 │   └── tests/              NixOS VM tests
 ├── src/
 │   ├── main.rs             command-line parsing
+│   ├── lib.rs              everything else, so integration tests can use it
 │   ├── config.rs
 │   ├── daemon.rs           startup and shutdown
 │   ├── http.rs             listener, request checks, limits
@@ -505,7 +510,7 @@ Main dependencies: `rmcp` (the official Rust MCP SDK), `axum`, `tokio`, `serde`,
 
 NixOS VM tests provide a root-owned, delegated cgroup setup without needing root on the development machine. They set the kernel to panic on any out-of-memory kill, so memory tests must set `vm.panic_on_oom` to 0.
 
-Integration tests skip with a clear message when a prerequisite is missing, except in CI, where that's a failure.
+Integration tests skip with a clear message when a prerequisite is missing, unless `ELYTRA_REQUIRE_INTEGRATION` is set, as it is in CI.
 
 Security tests must each show that an attack fails:
 
@@ -560,6 +565,7 @@ Each step ends in something that works and is tested. Steps 1–6 make a usable 
 ### Step 5: Manager and cleanup
 
 - Add the registry, ownership by client, per-shell ordering, sandbox limits, idle expiry and maximum lifetime.
+- Drop environments that no shell has used for a configurable time.
 - Add the startup lock and cleanup of leftover sandboxes.
 
 **Done when:** unit tests cover ownership and expiry with a fake runtime and a simulated clock, including that a call restarts the idle period, and an integration test kills the daemon with `SIGKILL`, restarts it, and finds no leftover processes or files.
@@ -613,7 +619,7 @@ Checked with a prototype using a recent nixpkgs `gvisor` package. Step reference
 | Killing the client leaves the command running; the kill sequence stops it | Verified with `SIGKILL`; the `SIGTERM` stage is untested (step 4) |
 | Disk-backed overlay enforces its size limit | Verified |
 | `config.json` limits are ignored when rootless | Verified for memory and tasks |
-| Downloads allowed but builds refused with `--max-jobs 0` | Verified |
+| Downloads allowed but builds refused when realising output paths | Verified, by an integration test |
 | Allowlist proxy over a Unix socket with `--network=none` | Verified with a minimal proxy |
 | `rmcp` builds with the nixpkgs Rust toolchain | Verified |
 | Memory and task limits through a delegated cgroup | Verified in a NixOS VM; exceeding either one kills the sandbox |

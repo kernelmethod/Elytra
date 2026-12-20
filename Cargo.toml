@@ -1,0 +1,25 @@
+[package]
+name = "elytra"
+version = "0.1.0"
+edition = "2024"
+description = "MCP server that gives an LLM a shell in a gVisor sandbox with tools from Nix"
+publish = false
+
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+humantime = "2.4.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
