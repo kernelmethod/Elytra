@@ -1,8 +1,11 @@
 name: CI
 
+# A tag vX.Y.Z runs the same checks, and if they pass, publishes a GitHub
+# release of that tag.
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -42,3 +45,25 @@ jobs:
       # Ubuntu doesn't let unprivileged programs mount in a user namespace.
       - run: sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
       - run: nix develop --command cargo test --locked
+
+  release:
+    needs: [check, integration]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "The tag is $GITHUB_REF_NAME, but Cargo.toml says $version" >&2
+            exit 1
+          fi
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

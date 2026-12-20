@@ -231,4 +231,6 @@ nix flake check    # formatting, Clippy, unit tests and the NixOS VM test, as in
 nix build
 ```
 
+To release, set the version in `Cargo.toml`, commit, and push a tag `v<version>`. CI runs its checks on the tag, then publishes a GitHub release. Install a release with `github:kernelmethod/Elytra/v<version>`.
+
 Integration tests need a working Nix store, a binary cache and unprivileged user namespaces, and skip themselves if something is missing. Set `ELYTRA_REQUIRE_INTEGRATION=1` to make that a failure. The VM test checks the NixOS service, its limits and its refusals, and needs KVM.
