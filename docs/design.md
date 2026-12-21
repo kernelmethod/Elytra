@@ -146,6 +146,8 @@ The server also can't tell apart two conversations that use the same token. This
 
 Successful results include structured content and an equivalent text block.
 
+The server's instructions tell the LLM to request every package it needs in `create_shell`, since nothing can be installed later, and whether package managers such as `pip` can reach the network. They follow `packages.policy` and `network.mode`.
+
 ### `create_shell`
 
 | Input | Type | Notes |

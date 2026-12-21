@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::time::{Instant, interval_at};
 
 use crate::{
-    config::{Config, Enforcement, NetworkMode},
+    config::{Config, Enforcement, NetworkMode, PackagePolicy},
     environment::{BASE_PACKAGES, EnvironmentError, MAX_REQUESTED, PackageName},
     manager::{Backend, ClientId, CloseReason, CommandRequest, Manager, ManagerError},
     runtime::{Ending, HostMount, KEEP_OUTPUT, MAX_COMMAND, RuntimeError, WORKDIR},
@@ -36,6 +36,31 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 const INSTRUCTIONS: &str = "\
 Runs commands in a sandboxed Linux shell. Call `create_shell` first, pass the `shell_id` it \
 returns to `shell`, and call `destroy_shell` when you are finished.";
+
+/// Tells the LLM how it can get software, which depends on the configuration.
+fn instructions(policy: PackagePolicy, network: NetworkMode) -> String {
+    const REQUEST: &str = " Software comes from nixpkgs: name every package you need in \
+                           `create_shell`'s `packages`, such as `python3Packages.numpy`, because \
+                           nothing can be installed in a running shell, which has no `nix` \
+                           command. For more packages, create another shell.";
+    let packages = match policy {
+        PackagePolicy::Any => REQUEST.into(),
+        PackagePolicy::Allowlist => format!("{REQUEST} The operator allows only some packages."),
+        PackagePolicy::None => " Shells have only the packages that `create_shell` lists.".into(),
+    };
+    let managers = match network {
+        NetworkMode::None => {
+            " Shells have no network, so `pip`, `npm` and other package managers can't download \
+             anything."
+        }
+        NetworkMode::Proxy => {
+            " Package managers such as `pip` and `npm` can download only from the \
+             `allowed_hosts` that `create_shell` returns, over HTTPS through the proxy, and what \
+             they install is deleted with the shell."
+        }
+    };
+    format!("{INSTRUCTIONS}{packages}{managers}")
+}
 
 /// Answers MCP requests.
 pub struct Handler<B> {
@@ -63,6 +88,7 @@ struct Settings {
     max_lifetime: Duration,
     /// The host directories that clients may ask for, by name.
     mounts: BTreeMap<String, HostMount>,
+    instructions: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -232,6 +258,7 @@ impl<B: Backend> Handler<B> {
                     (name.clone(), mount)
                 })
                 .collect(),
+            instructions: instructions(config.packages.policy, config.network.mode),
         };
         Self {
             manager,
@@ -431,7 +458,7 @@ impl<B: Backend> ServerHandler for Handler<B> {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("elytra", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(self.settings.instructions.clone())
     }
 
     async fn list_tools(
@@ -713,6 +740,24 @@ mod tests {
                 assert_eq!(keys(properties), keys(limits));
             }
         }
+    }
+
+    #[test]
+    fn instructions_describe_how_to_get_software() {
+        let any = instructions(PackagePolicy::Any, NetworkMode::None);
+        assert!(any.starts_with(INSTRUCTIONS));
+        assert!(
+            any.contains("`packages`") && any.contains("no network"),
+            "{any}"
+        );
+        assert!(!any.contains("only some"), "{any}");
+
+        let allowlist = instructions(PackagePolicy::Allowlist, NetworkMode::Proxy);
+        assert!(allowlist.contains("only some packages"), "{allowlist}");
+        assert!(allowlist.contains("`allowed_hosts`"), "{allowlist}");
+
+        let none = instructions(PackagePolicy::None, NetworkMode::None);
+        assert!(!none.contains("`packages`,"), "{none}");
     }
 
     #[test]
