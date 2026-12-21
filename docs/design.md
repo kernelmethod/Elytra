@@ -185,7 +185,7 @@ Takes a `shell_id` and deletes the sandbox and its files. Destroying a shell twi
 
 ### Errors
 
-Each tool error has a stable code and a message the LLM can act on: `shell_not_found`, `unknown_package`, `package_unavailable` (refused by the operator or by nixpkgs), `package_not_cached`, `environment_failed`, `limit_reached`, `unknown_mount`, `invalid_argument`, `sandbox_died`, `internal`. The result's text is the code, a colon and the message. It has no structured content, because that would have to match the tool's output schema. Calling a tool that doesn't exist is a protocol error. `limit_reached` says when the client's next shell is due to expire. Host paths and raw `runsc` logs go to the daemon's log, not into tool results. Authentication failures are HTTP errors, not tool errors.
+Each tool error has a stable code and a message the LLM can act on: `shell_not_found`, `unknown_package`, `package_unavailable` (refused by the operator or by nixpkgs), `package_not_cached`, `environment_failed`, `limit_reached`, `unknown_mount`, `invalid_argument`, `sandbox_died`, `internal`. The result's text is the code, a colon and the message. It has no structured content, because that would have to match the tool's output schema. Calling a tool that doesn't exist is a protocol error. An unknown argument is an `invalid_argument` error, so that a guessed argument such as `cwd` isn't silently ignored. The exception is `conversation_id`, which llama.cpp's `llama-server` adds to every call: it is dropped. `limit_reached` says when the client's next shell is due to expire. Host paths and raw `runsc` logs go to the daemon's log, not into tool results. Authentication failures are HTTP errors, not tool errors.
 
 ## Shell behaviour
 

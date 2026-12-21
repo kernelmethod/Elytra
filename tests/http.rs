@@ -635,6 +635,14 @@ async fn mistakes_get_tool_errors() {
     ] {
         assert_error(&client.call(tool, arguments).await, code);
     }
+    // Some clients add arguments of their own to every call.
+    let result = client
+        .call(
+            "shell",
+            json!({ "shell_id": shell, "command": "true", "conversation_id": "a" }),
+        )
+        .await;
+    assert_eq!(result["exit_code"], 0, "{result}");
     client
         .call("destroy_shell", json!({ "shell_id": shell }))
         .await;

@@ -379,7 +379,18 @@ fn milliseconds(duration: Duration) -> u64 {
     duration.as_millis().try_into().unwrap_or(u64::MAX)
 }
 
-fn parse<T: DeserializeOwned>(arguments: JsonObject) -> Result<T, ToolError> {
+/// Arguments that some clients add to every tool call on their own. The LLM
+/// can't leave them out, so they are dropped instead of being refused like
+/// other unknown arguments.
+const CLIENT_ARGUMENTS: &[&str] = &[
+    // llama.cpp's llama-server.
+    "conversation_id",
+];
+
+fn parse<T: DeserializeOwned>(mut arguments: JsonObject) -> Result<T, ToolError> {
+    for name in CLIENT_ARGUMENTS {
+        arguments.remove(*name);
+    }
     serde_json::from_value(Value::Object(arguments))
         .map_err(|error| ToolError::new("invalid_argument", error))
 }
