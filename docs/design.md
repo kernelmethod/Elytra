@@ -273,7 +273,7 @@ Sandboxes live in the state directory, by default `elytra-<uid>` in `$TMPDIR`. I
     └── sock/               egress proxy socket, if enabled
 ```
 
-Shell IDs are 128-bit random values. Internal container names are derived from them, never from client input.
+Shell IDs are 14 random lowercase letters and digits, about 72 bits of entropy. Internal container names are derived from them, never from client input.
 
 ### Store view
 

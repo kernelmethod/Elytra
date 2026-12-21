@@ -55,13 +55,16 @@ impl SandboxId {
         &self.0
     }
 
-    /// Recognises the IDs that `random` creates.
+    /// Recognises the IDs that `random` creates, and the 32 hex digits that
+    /// earlier versions used, so that sandboxes they left are cleaned up.
     fn parse(name: &str) -> Option<Self> {
-        let valid = name.len() == 32
+        let current =
+            name.len() == ID_LENGTH && name.bytes().all(|byte| ID_ALPHABET.contains(&byte));
+        let legacy = name.len() == 32
             && name
                 .bytes()
                 .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-        valid.then(|| Self(name.into()))
+        (current || legacy).then(|| Self(name.into()))
     }
 }
 
@@ -72,14 +75,37 @@ impl Borrow<str> for SandboxId {
     }
 }
 
+/// Characters of IDs: safe in URLs, paths and command lines, never a leading
+/// `-` that a program could take for an option, and in one case, so that
+/// nothing is lost when an ID is retyped.
+const ID_ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+
+/// Gives 14 × log2(36) ≈ 72.4 bits of entropy.
+const ID_LENGTH: usize = 14;
+
 #[expect(
     clippy::expect_used,
     reason = "IDs must not be guessable, so there is no safe way to go on"
 )]
 fn random_id() -> String {
-    let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).expect("the kernel always provides random bytes");
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    // Bytes from 252 up are dropped, so that every character is equally
+    // likely: 252 is the largest multiple of 36 that fits in a byte.
+    const LIMIT: u8 = 252;
+    let mut id = String::with_capacity(ID_LENGTH);
+    while id.len() < ID_LENGTH {
+        let mut bytes = [0; 2 * ID_LENGTH];
+        getrandom::fill(&mut bytes).expect("the kernel always provides random bytes");
+        id.extend(
+            bytes
+                .into_iter()
+                .filter(|&byte| byte < LIMIT)
+                .filter_map(|byte| usize::from(byte).checked_rem(ID_ALPHABET.len()))
+                .filter_map(|index| ID_ALPHABET.get(index))
+                .map(|&character| char::from(character)),
+        );
+    }
+    id.truncate(ID_LENGTH);
+    id
 }
 
 impl fmt::Display for SandboxId {
@@ -379,13 +405,51 @@ mod tests {
     #[test]
     fn ids_are_random_and_safe_in_paths() {
         let id = SandboxId::random();
-        assert_eq!(id.as_str().len(), 32);
-        assert!(id.as_str().bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(id.as_str().len(), ID_LENGTH);
+        assert!(
+            id.as_str()
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        );
         assert_ne!(id, SandboxId::random());
 
         assert_eq!(SandboxId::parse(id.as_str()), Some(id));
-        for name in ["", "..", "0123", &"g".repeat(32), &"A".repeat(32)] {
+        let legacy = "0123456789abcdef0123456789abcdef";
+        assert_eq!(SandboxId::parse(legacy).unwrap().as_str(), legacy);
+        for name in [
+            "",
+            "..",
+            "0123",
+            "-0123456789abc",
+            "0123456789abcD",
+            "0123456789ab_d",
+            &"a".repeat(ID_LENGTH + 1),
+            &"g".repeat(32),
+            &"A".repeat(32),
+        ] {
             assert_eq!(SandboxId::parse(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn ids_use_every_character_evenly() {
+        let mut counts = [0_u32; 36];
+        let ids = 2000;
+        for _ in 0..ids {
+            for byte in random_id().bytes() {
+                let index = ID_ALPHABET.iter().position(|&c| c == byte).unwrap();
+                counts[index] += 1;
+            }
+        }
+        // Each character is expected 2000 × 14 / 36 ≈ 778 times, with a
+        // standard deviation of about 28.
+        let expected = (ids * ID_LENGTH as u32) / 36;
+        for (count, character) in counts.iter().zip(ID_ALPHABET) {
+            assert!(
+                count.abs_diff(expected) < 200,
+                "{} appeared {count} times",
+                char::from(*character)
+            );
         }
     }
 
