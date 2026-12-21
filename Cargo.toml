@@ -1,6 +1,6 @@
 [package]
 name = "elytra"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "MCP server that gives an LLM a shell in a gVisor sandbox with tools from Nix"
 publish = false
