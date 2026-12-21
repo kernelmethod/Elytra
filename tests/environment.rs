@@ -95,16 +95,10 @@ async fn builds_an_environment_from_names() {
             .exists()
     );
 
-    // The closure is complete, and the view has a mount point for all of it.
+    // The closure is complete.
     assert!(environment.closure.len() > BASE_PACKAGES.len());
     assert!(environment.closure.contains(&environment.path));
-    let mut expected: Vec<_> = environment
-        .closure
-        .iter()
-        .map(|path| environment.view.join(path.file_name().unwrap()))
-        .collect();
-    expected.sort();
-    assert_eq!(entries(&environment.view), expected);
+    assert!(environment.closure.iter().all(|path| path.exists()));
 }
 
 #[tokio::test]
@@ -113,7 +107,7 @@ async fn reuses_an_environment() {
         return;
     };
     let first = builder.get(&names(&["tree", "file"])).await.unwrap();
-    let marker = first.view.join("marker");
+    let marker = dir.path().join("envs").join(&first.id).join("marker");
     fs::write(&marker, "").unwrap();
 
     // Another order, and a new builder, as after a restart. It has no time to

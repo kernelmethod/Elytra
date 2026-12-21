@@ -8,6 +8,7 @@
 
 use std::{
     fs, io,
+    os::fd::{AsFd, OwnedFd},
     path::{Path, PathBuf},
     pin::pin,
     process::Stdio,
@@ -128,6 +129,9 @@ impl Runtime {
     /// or if `cancelled` completes. Dropping the future instead leaves them
     /// running, so only do that if the sandbox is about to be destroyed.
     ///
+    /// The command gets `channel` as descriptor [`INSTALL_FD`](super::INSTALL_FD),
+    /// for `elytra-install` to ask for packages through.
+    ///
     /// If this returns [`RuntimeError::SandboxDied`], the sandbox still has to
     /// be destroyed, but can't be used for anything else.
     pub async fn run(
@@ -136,6 +140,7 @@ impl Runtime {
         environment: &Environment,
         command: &ShellCommand,
         cancelled: impl Future<Output = ()>,
+        channel: OwnedFd,
     ) -> Result<CommandResult, RuntimeError> {
         if command.command.len() > MAX_COMMAND {
             return Err(RuntimeError::InvalidCommand("is too long"));
@@ -160,7 +165,7 @@ impl Runtime {
         let mut client = self
             .0
             .runsc
-            .exec_file(id, &files.process(), &files.pid())
+            .exec_file(id, &files.process(), &files.pid(), channel.as_fd())
             .stdin(if command.stdin.is_empty() {
                 Stdio::null()
             } else {
@@ -173,6 +178,9 @@ impl Runtime {
                 tracing::error!(%id, %error, "couldn't run runsc");
                 RuntimeError::Failed(ACTION)
             })?;
+        // Whoever holds the other end must see it close once the sandbox's
+        // processes have let go of theirs.
+        drop(channel);
         let stdin = client.stdin.take();
         let pipes = client.stdout.take().zip(client.stderr.take());
         let (stdout_pipe, stderr_pipe) = pipes.ok_or(RuntimeError::Failed(ACTION))?;

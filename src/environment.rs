@@ -12,7 +12,6 @@ use std::{
     env::consts::ARCH,
     ffi::OsString,
     fmt, fs, io,
-    os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::{Output, Stdio},
     str::FromStr,
@@ -131,8 +130,6 @@ pub struct Environment {
     pub path: PathBuf,
     /// Every store path the environment needs, including `path`.
     pub closure: Vec<PathBuf>,
-    /// Holds an empty mount point for each path in `closure`.
-    pub view: PathBuf,
 }
 
 /// Why an environment couldn't be provided.
@@ -510,7 +507,6 @@ fn load(id: &str, directory: &Path) -> io::Result<Option<Environment>> {
         id: id.to_owned(),
         path,
         closure: closure.lines().map(PathBuf::from).collect(),
-        view: directory.join("view"),
     }))
 }
 
@@ -534,8 +530,6 @@ async fn build(
 
     let path = fs::read_link(&root)?;
     let closure = closure(&path).await?;
-    let view = directory.join("view");
-    create_mount_points(&closure, &view)?;
 
     // `load` takes this file to mean that everything else is in place, so it
     // comes last and appears in one step.
@@ -552,7 +546,6 @@ async fn build(
         id: id.to_owned(),
         path,
         closure,
-        view,
     })
 }
 
@@ -754,29 +747,10 @@ fn failed(action: &'static str, output: &Output) -> EnvironmentError {
     EnvironmentError::Nix(action)
 }
 
-/// Creates an empty directory or file for each store path, for it to be mounted
-/// on. Nothing can be mounted on a symlink, so those are copied.
-fn create_mount_points(closure: &[PathBuf], view: &Path) -> io::Result<()> {
-    fs::create_dir(view)?;
-    for path in closure {
-        let name = path
-            .file_name()
-            .ok_or_else(|| io::Error::other(format!("unexpected store path {}", path.display())))?;
-        let mount_point = view.join(name);
-        let kind = fs::symlink_metadata(path)?.file_type();
-        if kind.is_symlink() {
-            symlink(fs::read_link(path)?, mount_point)?;
-        } else if kind.is_dir() {
-            fs::create_dir(mount_point)?;
-        } else {
-            fs::File::create_new(mount_point)?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::symlink;
+
     use super::*;
 
     fn names(names: &[&str]) -> Vec<PackageName> {
@@ -1026,33 +1000,11 @@ hint: this may be caused by two different versions of the same package";
             id: "id".into(),
             path: "/a".into(),
             closure: Vec::new(),
-            view: "/view".into(),
         };
         let mut state = State::default();
         let first = state.share(environment.clone());
         assert!(Arc::ptr_eq(&first, &state.share(environment.clone())));
         drop(first);
         assert_eq!(*state.share(environment.clone()), environment);
-    }
-
-    #[test]
-    fn mount_points_match_the_kind_of_store_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = |name: &str| dir.path().join(name);
-        fs::create_dir(store("directory")).unwrap();
-        fs::write(store("directory/file"), "contents").unwrap();
-        fs::write(store("file"), "contents").unwrap();
-        symlink("/nix/store/target", store("symlink")).unwrap();
-
-        let view = dir.path().join("view");
-        let closure = [store("directory"), store("file"), store("symlink")];
-        create_mount_points(&closure, &view).unwrap();
-
-        assert_eq!(fs::read_dir(view.join("directory")).unwrap().count(), 0);
-        assert_eq!(fs::read(view.join("file")).unwrap(), b"");
-        assert_eq!(
-            fs::read_link(view.join("symlink")).unwrap(),
-            Path::new("/nix/store/target")
-        );
     }
 }

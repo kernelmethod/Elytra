@@ -39,14 +39,18 @@ returns to `shell`, and call `destroy_shell` when you are finished.";
 
 /// Tells the LLM how it can get software, which depends on the configuration.
 fn instructions(policy: PackagePolicy, network: NetworkMode) -> String {
-    const REQUEST: &str = " Software comes from nixpkgs: name every package you need in \
-                           `create_shell`'s `packages`, such as `python3Packages.numpy`, because \
-                           nothing can be installed in a running shell, which has no `nix` \
-                           command. For more packages, create another shell.";
+    const REQUEST: &str = " Software comes from nixpkgs, by attribute name, such as `jq` or \
+                           `python3Packages.numpy`. Name the packages you need in \
+                           `create_shell`'s `packages`. To add more to a running shell, run \
+                           `elytra-install NAME...` in it: their programs are on `PATH` as soon \
+                           as it finishes, in every command. Shells have no `nix` command.";
     let packages = match policy {
         PackagePolicy::Any => REQUEST.into(),
         PackagePolicy::Allowlist => format!("{REQUEST} The operator allows only some packages."),
-        PackagePolicy::None => " Shells have only the packages that `create_shell` lists.".into(),
+        PackagePolicy::None => {
+            " Shells have only the packages that `create_shell` lists, and no more can be added."
+                .into()
+        }
     };
     let managers = match network {
         NetworkMode::None => {
@@ -538,8 +542,9 @@ fn tools(mounts: &BTreeMap<String, HostMount>) -> Vec<Tool> {
         tool(
             "create_shell",
             "Create a Linux shell in a new sandbox and return its `shell_id`, which the other \
-             tools need. Request every package you may need now, because packages can't be added \
-             later; for more, create another shell. Common command-line tools are always there. \
+             tools need. Request the packages you need. To add more later, run \
+             `elytra-install NAME...` in the shell, with a long enough `timeout_ms` for the \
+             download. Common command-line tools are always there. \
              The result lists the shell's packages, limits and network access. If `network` is \
              \"proxy\", HTTPS to `allowed_hosts` works through the proxy that $HTTPS_PROXY \
              names, and nothing else is reachable; if it is \"none\", there is no network. A \
@@ -747,7 +752,9 @@ mod tests {
         let any = instructions(PackagePolicy::Any, NetworkMode::None);
         assert!(any.starts_with(INSTRUCTIONS));
         assert!(
-            any.contains("`packages`") && any.contains("no network"),
+            any.contains("`packages`")
+                && any.contains("`elytra-install NAME...`")
+                && any.contains("no network"),
             "{any}"
         );
         assert!(!any.contains("only some"), "{any}");
@@ -757,7 +764,8 @@ mod tests {
         assert!(allowlist.contains("`allowed_hosts`"), "{allowlist}");
 
         let none = instructions(PackagePolicy::None, NetworkMode::None);
-        assert!(!none.contains("`packages`,"), "{none}");
+        assert!(!none.contains("`packages`."), "{none}");
+        assert!(!none.contains("elytra-install"), "{none}");
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::{
     collections::BTreeSet,
     fs,
     future::pending,
+    os::{fd::OwnedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::Arc,
@@ -98,7 +99,7 @@ impl Fixture {
             timeout,
         };
         self.runtime
-            .run(id, &self.environment, &command, pending())
+            .run(id, &self.environment, &command, pending(), no_channel())
             .await
             .unwrap()
     }
@@ -149,6 +150,12 @@ pub fn runtime_on(state: &Path, launcher: &str, platform: Platform) -> Runtime {
     .unwrap()
 }
 
+/// A channel for a call, which nothing answers.
+pub fn no_channel() -> OwnedFd {
+    let (theirs, _ours) = UnixStream::pair().unwrap();
+    theirs.into()
+}
+
 pub fn can_run_sandboxes() -> bool {
     has_nix_store() && has_user_namespaces()
 }
@@ -156,15 +163,8 @@ pub fn can_run_sandboxes() -> bool {
 /// Some systems allow the namespace but not mounting in it, so this mounts
 /// something.
 fn has_user_namespaces() -> bool {
-    let view = tempfile::tempdir().unwrap();
-    let runsc = Path::new(RUNSC).strip_prefix("/nix/store").unwrap();
-    fs::create_dir(view.path().join(runsc.iter().next().unwrap())).unwrap();
-    let output = Command::new(ELYTRA)
-        .args(["__launch", "--view"])
-        .arg(view.path())
-        .args(["--", RUNSC, "--version"])
-        .output()
-        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let output = elytra::doctor::launch_runsc_version(Path::new(ELYTRA), directory.path()).unwrap();
     prerequisite(
         output.status.success(),
         "no support for unprivileged user namespaces",

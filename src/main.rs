@@ -37,10 +37,13 @@ enum Command {
         /// Cgroup to join first
         #[arg(long, value_name = "DIRECTORY")]
         cgroup: Option<PathBuf>,
-        /// Directory with a mount point for each store path
+        /// Empty directory to hold the sandbox's view of the store
         #[arg(long, value_name = "DIRECTORY")]
-        view: PathBuf,
-        /// Command to run once the store paths are mounted
+        store: PathBuf,
+        /// Empty directory to prepare mounts in
+        #[arg(long, value_name = "DIRECTORY")]
+        stage: PathBuf,
+        /// Command to run once the first store paths are mounted
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
     },
@@ -84,9 +87,10 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         // This must stay ahead of anything that could start a thread.
         Command::Launch {
             cgroup,
-            view,
+            store,
+            stage,
             command,
-        } => match launch::launch(cgroup.as_deref(), &view, &command)? {},
+        } => return launch::launch(cgroup.as_deref(), &store, &stage, &command),
         command => command,
     };
     let config = load_config(cli.config)?;

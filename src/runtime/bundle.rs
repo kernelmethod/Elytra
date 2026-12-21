@@ -13,6 +13,17 @@ use crate::{environment::Environment, files::create_private_directory};
 /// The initial working directory.
 pub const WORKDIR: &str = "/workspace";
 
+/// A symlink to the shell's latest environment, whose `bin` comes first in
+/// `PATH`. `elytra-install` points it to a new one.
+pub const PROFILE: &str = "/nix/var/nix/profiles/default";
+
+/// The descriptor through which `elytra-install` asks for packages.
+pub const INSTALL_FD: u32 = 99;
+
+/// Asks the daemon for packages. It has to be on `PATH`, but outside the store.
+const INSTALL: &str = include_str!("scripts/install.sh");
+const INSTALL_PATH: &str = "usr/bin/elytra-install";
+
 const HOME: &str = "/root";
 
 /// Process 1 keeps the sandbox running and reaps orphans, which `sleep` alone
@@ -137,6 +148,8 @@ impl Process {
     fn new(environment: &Environment, args: &[&str], cwd: &'static str, proxied: bool) -> Self {
         let path = environment.path.display();
         let bash = format!("{path}/bin/bash");
+        // The environment's own `bin` keeps Elytra's scripts working if the
+        // profile is gone.
         Self {
             terminal: false,
             // This is the daemon's user on the host.
@@ -146,7 +159,7 @@ impl Process {
                 .collect(),
             // The complete environment. Nothing comes from the daemon's.
             env: [
-                format!("PATH={path}/bin"),
+                format!("PATH={PROFILE}/bin:{path}/bin:/usr/bin"),
                 format!("HOME={HOME}"),
                 "USER=root".into(),
                 "LANG=C.UTF-8".into(),
@@ -186,9 +199,14 @@ fn proxy_variables() -> Vec<String> {
 }
 
 impl Spec {
-    /// `proxy` is the host directory with the proxy's socket, if the sandbox
-    /// uses it.
-    fn new(environment: &Environment, host_mounts: &[HostMount], proxy: Option<&Path>) -> Self {
+    /// `store` is the host directory that becomes `/nix/store`. `proxy` is the
+    /// host directory with the proxy's socket, if the sandbox uses it.
+    fn new(
+        environment: &Environment,
+        store: &Path,
+        host_mounts: &[HostMount],
+        proxy: Option<&Path>,
+    ) -> Self {
         let mut mounts = vec![
             Mount {
                 destination: "/proc".into(),
@@ -205,7 +223,7 @@ impl Spec {
             Mount {
                 destination: "/nix/store".into(),
                 kind: "bind",
-                source: environment.view.clone(),
+                source: store.to_owned(),
                 options: &["rbind", "ro", "nosuid", "nodev"],
             },
         ];
@@ -261,16 +279,18 @@ fn init(proxied: bool) -> String {
     }
 }
 
-/// Writes a bundle to `directory`, which must not exist yet. `proxy` is the
-/// directory with the proxy's socket, if the sandbox uses it.
+/// Writes a bundle to `directory`, which must not exist yet. `store` is the
+/// directory that becomes `/nix/store`, and `proxy` the directory with the
+/// proxy's socket, if the sandbox uses it.
 pub(super) fn create(
     directory: &Path,
     environment: &Environment,
+    store: &Path,
     mounts: &[HostMount],
     proxy: Option<&Path>,
 ) -> io::Result<()> {
     create_private_directory(directory)?;
-    let spec = serde_json::to_vec_pretty(&Spec::new(environment, mounts, proxy))?;
+    let spec = serde_json::to_vec_pretty(&Spec::new(environment, store, mounts, proxy))?;
     fs::write(directory.join("config.json"), spec)?;
     let root = directory.join("rootfs");
     create_root(&root, environment)?;
@@ -294,6 +314,7 @@ fn create_root(root: &Path, environment: &Environment) -> io::Result<()> {
         "dev",
         "etc",
         "nix/store",
+        "nix/var/nix/profiles",
         "proc",
         "root",
         "run/elytra",
@@ -314,6 +335,13 @@ fn create_root(root: &Path, environment: &Environment) -> io::Result<()> {
 
     symlink(environment.path.join("bin/sh"), root.join("bin/sh"))?;
     symlink(environment.path.join("bin/env"), root.join("usr/bin/env"))?;
+    symlink(
+        &environment.path,
+        root.join(PROFILE.trim_start_matches('/')),
+    )?;
+    let install = root.join(INSTALL_PATH);
+    fs::write(&install, INSTALL)?;
+    fs::set_permissions(&install, fs::Permissions::from_mode(0o555))?;
     for (file, contents) in [
         ("passwd", format!("root:x:0:0:root:{HOME}:/bin/sh\n")),
         ("group", "root:x:0:\n".into()),
@@ -335,7 +363,6 @@ mod tests {
             id: "id".into(),
             path: "/nix/store/x-elytra-env".into(),
             closure: vec!["/nix/store/x-elytra-env".into()],
-            view: "/state/envs/id/view".into(),
         }
     }
 
@@ -343,7 +370,14 @@ mod tests {
     fn config_has_the_settings_that_matter() {
         let dir = tempfile::tempdir().unwrap();
         let bundle = dir.path().join("bundle");
-        create(&bundle, &environment(), &[], None).unwrap();
+        create(
+            &bundle,
+            &environment(),
+            Path::new("/state/store"),
+            &[],
+            None,
+        )
+        .unwrap();
         let config = fs::read(bundle.join("config.json")).unwrap();
         let config: Value = serde_json::from_slice(&config).unwrap();
 
@@ -377,7 +411,7 @@ mod tests {
             [&json!({
                 "destination": "/nix/store",
                 "type": "bind",
-                "source": "/state/envs/id/view",
+                "source": "/state/store",
                 "options": ["rbind", "ro", "nosuid", "nodev"],
             })]
         );
@@ -399,7 +433,7 @@ mod tests {
                 writable: true,
             },
         ];
-        create(&bundle, &environment(), &mounts, None).unwrap();
+        create(&bundle, &environment(), Path::new("/store"), &mounts, None).unwrap();
         let config: Value =
             serde_json::from_slice(&fs::read(bundle.join("config.json")).unwrap()).unwrap();
         let mounts = config["mounts"].as_array().unwrap();
@@ -427,13 +461,18 @@ mod tests {
 
     #[test]
     fn environment_variables_are_a_fixed_list() {
-        let names: Vec<_> = Spec::new(&environment(), &[], None)
+        let env = Spec::new(&environment(), Path::new("/store"), &[], None)
             .process
-            .env
+            .env;
+        let names: Vec<_> = env
             .iter()
             .map(|variable| variable.split_once('=').unwrap().0.to_owned())
             .collect();
         assert_eq!(names, ["PATH", "HOME", "USER", "LANG", "SSL_CERT_FILE"]);
+        assert_eq!(
+            env[0],
+            "PATH=/nix/var/nix/profiles/default/bin:/nix/store/x-elytra-env/bin:/usr/bin"
+        );
     }
 
     #[test]
@@ -450,5 +489,13 @@ mod tests {
         assert_eq!(mode & 0o7777, 0o1777);
         assert_ne!(fs::read_dir(root.join("tmp")).unwrap().count(), 0);
         assert_eq!(fs::read_dir(root.join("nix/store")).unwrap().count(), 0);
+
+        // Packages can be added.
+        assert_eq!(
+            fs::read_link(root.join("nix/var/nix/profiles/default")).unwrap(),
+            Path::new("/nix/store/x-elytra-env")
+        );
+        let install = fs::metadata(root.join("usr/bin/elytra-install")).unwrap();
+        assert_eq!(install.permissions().mode() & 0o7777, 0o555);
     }
 }

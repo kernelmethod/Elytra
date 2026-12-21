@@ -2,6 +2,7 @@
 
 mod bundle;
 pub mod cgroup;
+mod keeper;
 pub mod launch;
 mod output;
 mod processes;
@@ -16,12 +17,16 @@ use std::{
     io,
     os::fd::AsRawFd,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
-use tokio::{net::UnixListener, process::Command, sync::oneshot, task::JoinHandle};
+use tokio::{
+    net::UnixListener,
+    process::Command,
+    sync::{Mutex as AsyncMutex, oneshot},
+    task::JoinHandle,
+};
 
 use crate::{
     config::{ByteSize, Platform},
@@ -31,9 +36,10 @@ use crate::{
 };
 
 use cgroup::{Cgroups, Limit};
+use keeper::{Keeper, KeeperError};
 use runsc::Runsc;
 
-pub use bundle::{HostMount, WORKDIR};
+pub use bundle::{HostMount, INSTALL_FD, PROFILE, WORKDIR};
 pub use output::{KEEP_OUTPUT, StreamOutput};
 pub(crate) use runsc::RUNSC;
 pub use runsc::{Container, ContainerStatus};
@@ -41,6 +47,9 @@ pub use shell::{CommandResult, Ending, MAX_COMMAND, ShellCommand};
 
 /// How long a sandbox may take to start. It normally takes well under a second.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long mounting more store paths in a sandbox may take.
+const MOUNT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Names a sandbox and its directory. IDs can't be guessed.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -172,6 +181,8 @@ struct Inner {
     proxy: Option<Proxy>,
     /// Serves each sandbox's proxy socket, along with its tunnels.
     proxy_tasks: Mutex<HashMap<SandboxId, JoinHandle<()>>>,
+    /// Can add store paths to each sandbox.
+    keepers: Mutex<HashMap<SandboxId, Arc<AsyncMutex<Keeper>>>>,
 }
 
 impl Runtime {
@@ -204,6 +215,7 @@ impl Runtime {
             cgroups: options.cgroups,
             proxy: options.proxy,
             proxy_tasks: Mutex::default(),
+            keepers: Mutex::default(),
         })))
     }
 
@@ -247,6 +259,40 @@ impl Runtime {
         receiver.await.unwrap_or(Err(RuntimeError::Interrupted))
     }
 
+    /// Makes the store paths of `environment` available in a running sandbox,
+    /// besides the ones it has. Programs already running there see them too.
+    ///
+    /// This always runs to completion, even if its future is dropped.
+    pub async fn add(&self, id: &SandboxId, environment: &Environment) -> Result<(), RuntimeError> {
+        const ACTION: &str = "add the packages to the sandbox";
+
+        let keeper = self.0.keepers().get(id).cloned();
+        let keeper = keeper.ok_or(RuntimeError::Failed(ACTION))?;
+        let inner = Arc::clone(&self.0);
+        let id = id.clone();
+        let closure = environment.closure.clone();
+        // Stopping halfway would leave an answer that the next request would
+        // take for its own.
+        let task = tokio::spawn(async move {
+            let mut keeper = keeper.lock().await;
+            let error = match tokio::time::timeout(MOUNT_TIMEOUT, keeper.mount(&closure)).await {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(KeeperError::Refused(error))) => error,
+                Ok(Err(KeeperError::Broken(error))) => {
+                    inner.keepers().remove(&id);
+                    error
+                }
+                Err(_) => {
+                    inner.keepers().remove(&id);
+                    "timed out".into()
+                }
+            };
+            tracing::error!(%id, error, "couldn't {ACTION}");
+            Err(RuntimeError::Failed(ACTION))
+        });
+        task.await.unwrap_or(Err(RuntimeError::Failed(ACTION)))
+    }
+
     /// Prepares a command that runs `args` in a sandbox, in the initial working
     /// directory and with the initial environment variables. The program is
     /// looked up in the sandbox's `PATH`.
@@ -269,6 +315,7 @@ impl Runtime {
         if let Some(task) = self.0.proxy_tasks().remove(id) {
             task.abort();
         }
+        self.0.keepers().remove(id);
         // This works even if runsc doesn't respond.
         if let Some(cgroups) = &self.0.cgroups {
             cgroups.destroy(id).await?;
@@ -321,6 +368,10 @@ impl Inner {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn keepers(&self) -> std::sync::MutexGuard<'_, HashMap<SandboxId, Arc<AsyncMutex<Keeper>>>> {
+        self.keepers.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Opens the sandbox's socket to the proxy, in a directory of its own, and
     /// returns the directory.
     fn open_proxy(&self, id: &SandboxId, proxy: &Proxy) -> io::Result<PathBuf> {
@@ -348,13 +399,17 @@ impl Inner {
         let directory = self.directory(id);
         let bundle = directory.join("bundle");
         let overlay = directory.join("overlay");
+        let store = directory.join("store");
+        let stage = directory.join("stage");
         let log = directory.join("runsc.log");
-        create_private_directory(&overlay)?;
+        for directory in [&overlay, &store, &stage] {
+            create_private_directory(directory)?;
+        }
         let proxy = match &self.proxy {
             Some(proxy) => Some(self.open_proxy(id, proxy)?),
             None => None,
         };
-        bundle::create(&bundle, environment, mounts, proxy.as_deref())?;
+        bundle::create(&bundle, environment, &store, mounts, proxy.as_deref())?;
 
         let mut command = Command::new(&self.launcher);
         command.arg("__launch");
@@ -362,31 +417,26 @@ impl Inner {
             command.arg("--cgroup").arg(cgroups.create(id)?);
         }
         command
-            .arg("--view")
-            .arg(&environment.view)
+            .arg("--store")
+            .arg(&store)
+            .arg("--stage")
+            .arg(&stage)
             .arg("--")
             .args(self.runsc.run(id, &bundle, &overlay, self.disk, &log))
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            // `__launch` closes this before it starts runsc. Otherwise the
-            // sandbox would hold it open.
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let output = command.output().await.map_err(|error| {
-            tracing::error!(%id, %error, "couldn't run the launcher");
-            RuntimeError::Failed(ACTION)
-        })?;
-        if !output.status.success() {
-            tracing::error!(
-                %id,
-                status = %output.status,
-                launcher = String::from_utf8_lossy(&output.stderr).trim_end(),
-                runsc = read_log(&log).trim_end(),
-                "couldn't {ACTION}"
-            );
-            return Err(RuntimeError::Failed(ACTION));
-        }
+            .env_clear();
+        let keeper = Keeper::start(command, &environment.closure)
+            .await
+            .map_err(|launcher| {
+                tracing::error!(
+                    %id,
+                    launcher,
+                    runsc = read_log(&log).trim_end(),
+                    "couldn't {ACTION}"
+                );
+                RuntimeError::Failed(ACTION)
+            })?;
+        self.keepers()
+            .insert(id.clone(), Arc::new(AsyncMutex::new(keeper)));
         self.runsc.await_init(id).await
     }
 }

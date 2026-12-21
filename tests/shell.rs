@@ -25,7 +25,7 @@ use elytra::runtime::{
     StreamOutput,
 };
 
-use common::sandbox::Fixture;
+use common::sandbox::{Fixture, no_channel};
 
 const LONG: Duration = Duration::from_secs(60);
 
@@ -285,7 +285,7 @@ async fn input_and_long_commands() {
         };
         fixture
             .runtime
-            .run(&id, &fixture.environment, &command, pending())
+            .run(&id, &fixture.environment, &command, pending(), no_channel())
             .await
     };
 
@@ -438,7 +438,7 @@ async fn cancelling_kills_the_command() {
         let cancelled = tokio::time::sleep(Duration::from_millis(delay));
         let result = fixture
             .runtime
-            .run(&id, &fixture.environment, &command, cancelled)
+            .run(&id, &fixture.environment, &command, cancelled, no_channel())
             .await
             .unwrap();
         assert_eq!(result.ending, Ending::Cancelled);
@@ -478,7 +478,7 @@ async fn a_dead_sandbox_is_recognised() {
         };
         fixture
             .runtime
-            .run(id, &fixture.environment, &command, pending())
+            .run(id, &fixture.environment, &command, pending(), no_channel())
             .await
     };
 

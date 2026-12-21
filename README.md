@@ -5,7 +5,7 @@ Elytra is an MCP server that gives an LLM a shell in a [gVisor](https://gvisor.d
 - **Isolated.** Commands run under gVisor's kernel, see only the Nix store paths of the packages they asked for, read-only, and have no network, or only HTTPS to hosts the operator allows.
 - **Limited.** Each sandbox gets its own cgroup with limits on memory, CPU and processes, a size-capped disk, and time and output limits on every command.
 - **Like a shell.** Files, the working directory, exported variables and background processes persist between calls, and survive the client disconnecting.
-- **No root and no images.** Packages come from the Nix binary cache, by name. The daemon runs as an ordinary user.
+- **No root and no images.** Packages come from the Nix binary cache, by name, when a shell is created or later from inside it. The daemon runs as an ordinary user.
 
 The [design](docs/design.md) describes how it works and why.
 
@@ -16,6 +16,8 @@ The [design](docs/design.md) describes how it works and why.
 | `create_shell` | Starts a sandbox with the base packages (bash, coreutils, grep, sed, awk, find, tar, gzip, procps and CA certificates), any nixpkgs attributes the client names, such as `jq` or `python3Packages.requests`, and any of the operator's [host directories](#host-directories) it asks for. Returns a `shell_id` |
 | `shell` | Runs a bash command in a shell, with optional input and timeout. Returns the exit code, output, duration and working directory |
 | `destroy_shell` | Deletes a shell and its files |
+
+Commands in a shell can add packages with `elytra-install`, such as `elytra-install jq python3Packages.requests`. Their programs are on `PATH` as soon as it finishes, in that command and every later one. The daemon prepares the packages, with the same checks and `packages.policy` as `create_shell`, and mounts them in the sandbox, read-only. Shells have no `nix` command.
 
 A shell that isn't used for four hours, or that is a day old, is deleted.
 
@@ -174,7 +176,7 @@ allow_hosts = []            # for the proxy; "*" for every host
 
 A sandbox that exceeds its memory or task limit is stopped with its files, and the client is told which limit it hit. The limits are ceilings, not reservations: size `max_sandboxes` for the host.
 
-Packages must be in the binary cache: Elytra never builds them. The first shell with a new set of packages waits for them to download.
+Packages must be in the binary cache: Elytra never builds them. The first shell with a new set of packages waits for them to download, and so does `elytra-install`, within the command's timeout.
 
 ### Network
 
@@ -219,7 +221,7 @@ What Elytra doesn't protect against:
 - **Loopback traffic isn't encrypted.** If the daemon isn't running and nothing holds its port, another local user can listen on it and collect tokens from clients that connect. Socket activation, as in the NixOS module, keeps the port held.
 - **Code in a sandbox can change that sandbox's saved state**, such as its variables and working directory. This only affects that sandbox, and Elytra never interprets the state.
 - **With the proxy, data can be sent to any allowed host**, which with `*` is any HTTPS site. The proxy checks the name a tunnel is opened to, not the name inside TLS, so a content delivery network that serves an allowed name may serve others at the same addresses.
-- **Package downloads use the host's disk and bandwidth**, and any client can ask for any package in nixpkgs unless `packages.policy` says otherwise.
+- **Package downloads use the host's disk and bandwidth**, and any client, or code in its sandbox through `elytra-install`, can ask for any package in nixpkgs unless `packages.policy` says otherwise.
 - **Limits include gVisor's own use**, so a sandbox has a little less than its memory limit, and its task limit only approximates the number of processes in it.
 
 ## Development

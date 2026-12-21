@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeSet, sync::atomic::AtomicU32, sync::atomic::Ordering};
 
-use tokio::time::advance;
+use tokio::{io::AsyncWriteExt, time::advance};
 
 use super::*;
 use crate::runtime::{Ending, StreamOutput};
@@ -15,7 +15,7 @@ const SECOND: Duration = Duration::from_secs(1);
 #[derive(Default)]
 struct Fake {
     sandboxes: Mutex<BTreeSet<SandboxId>>,
-    log: Mutex<Vec<String>>,
+    log: Arc<Mutex<Vec<String>>>,
     /// How long `prepare` and `start` take.
     delay: Mutex<Duration>,
     failing_starts: AtomicU32,
@@ -47,16 +47,24 @@ fn count_down(counter: &AtomicU32) -> bool {
 }
 
 impl Backend for Fake {
+    /// Names the environment after the packages. `missing` doesn't exist.
     async fn prepare(
         &self,
-        _packages: &[PackageName],
+        packages: &[PackageName],
     ) -> Result<Arc<Environment>, Arc<EnvironmentError>> {
         self.delay().await;
+        let missing = PackageName::from_static("missing");
+        if packages.contains(&missing) {
+            return Err(Arc::new(EnvironmentError::Unknown(vec![missing])));
+        }
+        let mut names: Vec<_> = packages.iter().map(PackageName::as_str).collect();
+        names.sort_unstable();
+        names.dedup();
+        let id = format!("env[{}]", names.join(","));
         Ok(Arc::new(Environment {
-            id: "environment".into(),
-            path: "/environment".into(),
+            path: format!("/nix/store/{id}").into(),
+            id,
             closure: Vec::new(),
-            view: "/view".into(),
         }))
     }
 
@@ -74,17 +82,53 @@ impl Backend for Fake {
         Ok(())
     }
 
-    /// Understands `sleep <seconds>` and `die`. Anything else ends at once.
+    /// Understands `sleep <seconds>` and `die`, and `send <request>`, whose
+    /// answer is the output. `keep` keeps the channel, as a background process
+    /// would. Anything else ends at once.
     async fn run(
         &self,
         id: &SandboxId,
-        _environment: &Environment,
+        environment: &Environment,
         command: &ShellCommand,
         cancelled: impl Future<Output = ()> + Send,
+        channel: OwnedFd,
     ) -> Result<CommandResult, RuntimeError> {
         let text = &command.command;
         if text == "die" || !self.sandboxes.lock().unwrap().contains(id) {
             return Err(RuntimeError::SandboxDied);
+        }
+        let channel = StdUnixStream::from(channel);
+        channel.set_nonblocking(true).unwrap();
+        let mut channel = UnixStream::from_std(channel).unwrap();
+        if let Some(request) = text.strip_prefix("send ") {
+            channel
+                .write_all(format!("{request}\n").as_bytes())
+                .await
+                .unwrap();
+            // Every answer has two lines.
+            let mut reader = BufReader::new(channel);
+            let mut answer = String::new();
+            for _ in 0..2 {
+                reader.read_line(&mut answer).await.unwrap();
+            }
+            return Ok(CommandResult {
+                ending: Ending::Exited(0),
+                stdout: StreamOutput {
+                    text: answer,
+                    omitted: 0,
+                },
+                stderr: StreamOutput::default(),
+                duration: Duration::ZERO,
+                cwd: environment.id.clone(),
+            });
+        }
+        if text == "keep" {
+            let log = Arc::clone(&self.log);
+            tokio::spawn(async move {
+                let mut rest = Vec::new();
+                channel.read_to_end(&mut rest).await.unwrap();
+                log.lock().unwrap().push("channel closed".into());
+            });
         }
         self.log(format!("start {text}"));
         let seconds = text
@@ -103,6 +147,16 @@ impl Backend for Fake {
             duration: Duration::ZERO,
             cwd: "/workspace".into(),
         })
+    }
+
+    /// Fails for an environment with `unmountable`.
+    async fn add(&self, _id: &SandboxId, environment: &Environment) -> Result<(), RuntimeError> {
+        self.delay().await;
+        if environment.id.contains("unmountable") {
+            return Err(RuntimeError::Failed("add the packages to the sandbox"));
+        }
+        self.log(format!("add {}", environment.id));
+        Ok(())
     }
 
     async fn destroy(&self, id: &SandboxId) -> Result<(), RuntimeError> {
@@ -582,4 +636,114 @@ async fn sandboxes_that_resist_count_until_they_are_gone() {
         .store(100, Ordering::SeqCst);
     let error = manager.destroy(&client("bob"), &shell).await.unwrap_err();
     assert!(matches!(error, ManagerError::Runtime(_)), "{error:?}");
+}
+
+impl Manager<Fake> {
+    /// Sends a request through a call's channel, and returns the answer.
+    async fn send(&self, shell: &str, request: &str) -> String {
+        let request = CommandRequest {
+            command: format!("send {request}"),
+            stdin: String::new(),
+            timeout: None,
+        };
+        let result = self.run(&client("alice"), shell, request).await.unwrap();
+        result.stdout.text
+    }
+
+    /// The environment of a shell, and how many it had before.
+    fn environments(&self, shell: &str) -> (String, usize) {
+        let registry = self.0.registry();
+        let entry = &registry.shells[shell];
+        let id = entry.environment.as_ref().unwrap().id.clone();
+        (id, entry.earlier.len())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn calls_can_add_packages() {
+    let manager = manager();
+    let shell = manager
+        .create(&client("alice"), &[PackageName::from_static("git")], &[])
+        .await
+        .unwrap();
+    let shell = shell.as_str();
+    assert_eq!(manager.environments(shell), ("env[git]".into(), 0));
+
+    assert_eq!(
+        manager.send(shell, "install jq").await,
+        "ok /nix/store/env[git,jq]\nadded jq\n"
+    );
+    assert_eq!(
+        manager.send(shell, "install  ripgrep   jq git").await,
+        "ok /nix/store/env[git,jq,ripgrep]\nadded ripgrep\n"
+    );
+    assert_eq!(
+        manager.backend().take_log(),
+        ["add env[git,jq]", "add env[git,jq,ripgrep]"]
+    );
+    // Earlier environments stay in use, because their paths are still mounted.
+    assert_eq!(
+        manager.environments(shell),
+        ("env[git,jq,ripgrep]".into(), 2)
+    );
+
+    // Commands from now on run in the new environment.
+    let request = CommandRequest {
+        command: "send install git".into(),
+        stdin: String::new(),
+        timeout: None,
+    };
+    let result = manager.run(&client("alice"), shell, request).await.unwrap();
+    assert_eq!(result.cwd, "env[git,jq,ripgrep]");
+    assert_eq!(
+        result.stdout.text,
+        "ok /nix/store/env[git,jq,ripgrep]\nalready in this shell: git\n"
+    );
+    assert_eq!(manager.backend().take_log(), [] as [String; 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn bad_requests_change_nothing() {
+    let manager = manager();
+    let shell = manager.open("alice").await;
+    for (request, answer) in [
+        ("hello", "unknown request"),
+        ("", "unknown request"),
+        ("install", "name at least one package"),
+        (
+            "install jq a;b",
+            "invalid package name \"a;b\"; use a nixpkgs attribute name such as `jq` or \
+             `python3Packages.requests`",
+        ),
+        (
+            "install jq missing",
+            "nixpkgs has no packages with these names: missing",
+        ),
+        (
+            "install unmountable",
+            "couldn't add the packages to the sandbox",
+        ),
+    ] {
+        assert_eq!(
+            manager.send(&shell, request).await,
+            format!("error\n{answer}\n"),
+            "{request}"
+        );
+    }
+    let long = format!("install {}", "a".repeat(MAX_REQUEST));
+    assert_eq!(
+        manager.send(&shell, &long).await,
+        "error\nthe request is longer than 16384 bytes\n"
+    );
+    assert_eq!(manager.environments(&shell), ("env[]".into(), 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn channels_close_with_their_call() {
+    let manager = manager();
+    let shell = manager.open("alice").await;
+    manager.call("alice", &shell, "keep").await.unwrap();
+    sleep(Duration::from_millis(1)).await;
+    let log = manager.backend().take_log();
+    assert!(log.contains(&"channel closed".to_owned()), "{log:?}");
 }

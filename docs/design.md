@@ -16,7 +16,7 @@ Status: every step of the [implementation plan](#implementation-plan) is done, a
 
 ## Non-goals for v1
 
-- Installing packages from inside a sandbox.
+- Running Nix inside a sandbox. Commands can [ask the daemon](#adding-packages-to-a-running-shell) for more packages instead.
 - Interactive terminals (PTYs), GUIs or GPU access.
 - Sandboxes that survive a daemon restart.
 - Terminating TLS or listening on a non-loopback address. Remote access goes through a reverse proxy or tunnel.
@@ -39,6 +39,7 @@ The host kernel, Nix daemon, `runsc`, the pinned nixpkgs, the operator's configu
 | Reaching local services or the internet | No network by default; optional allowlist proxy |
 | Exhausting memory, CPU, processes or disk | Cgroup limits, a size-capped overlay, and caps on output, time and sandbox count |
 | Running code on the host through Nix | Package names only, resolved against a pinned nixpkgs; Nix expressions are never accepted |
+| Asking for packages from inside a sandbox | The same names, checks and operator policy as `create_shell`, through a socket that is open only while a call runs |
 | Another local user or process calling the server | A bearer token on every request, checked before the body is read |
 | A web page calling the server, including by DNS rebinding | The token, plus `Host` and `Origin` validation and no CORS headers |
 | Another client using someone's shell | Shells belong to the client that created them, and shell IDs can't be guessed |
@@ -71,7 +72,8 @@ elytra daemon
    └── egress proxy         optional, one listener per sandbox
          │
          ▼
-   elytra __launch          joins cgroup, builds store view, execs runsc
+   elytra __launch          joins cgroup, builds store view, starts runsc,
+         │                  then mounts more store paths on request
          │
    gVisor sandbox           one per shell
 ```
@@ -85,7 +87,7 @@ Elytra ships as one binary:
 | `elytra doctor` | Check prerequisites and report what would stop the daemon from starting |
 | `elytra __launch` | Internal helper, not for direct use |
 
-`__launch` is a separate process because `unshare(CLONE_NEWUSER)` only works in a single-threaded process, and the daemon uses a multi-threaded async runtime.
+`__launch` is a separate process because `unshare(CLONE_NEWUSER)` only works in a single-threaded process, and the daemon uses a multi-threaded async runtime. It stays for as long as its sandbox, in the sandbox's cgroup, so that store paths can be added.
 
 ### HTTP transport
 
@@ -146,7 +148,7 @@ The server also can't tell apart two conversations that use the same token. This
 
 Successful results include structured content and an equivalent text block.
 
-The server's instructions tell the LLM to request every package it needs in `create_shell`, since nothing can be installed later, and whether package managers such as `pip` can reach the network. They follow `packages.policy` and `network.mode`.
+The server's instructions tell the LLM to request the packages it needs in `create_shell`, that `elytra-install` adds more to a running shell, and whether package managers such as `pip` can reach the network. They follow `packages.policy` and `network.mode`.
 
 ### `create_shell`
 
@@ -263,12 +265,13 @@ Sandboxes live in the state directory, by default `elytra-<uid>` in `$TMPDIR`. I
 ├── runsc/                  runsc --root
 ├── envs/<env-hash>/
 │   ├── root                GC root: symlink to the environment
-│   ├── paths               closure, one store path per line; its modification time is the last use
-│   └── view/               empty mount points, one per store path
+│   └── paths               closure, one store path per line; its modification time is the last use
 └── sandboxes/<shell-id>/
     ├── bundle/             config.json and rootfs/
     ├── runsc.log           errors from starting the sandbox
     ├── overlay/            backing storage for sandbox writes
+    ├── store/              the store view, empty outside the launcher's namespace
+    ├── stage/              where the launcher prepares mounts
     ├── call-<id>/          the running command and its process ID
     └── sock/               egress proxy socket, if enabled
 ```
@@ -283,13 +286,16 @@ Instead, `__launch` puts the whole closure behind one mount:
 
 1. Join the sandbox's cgroup.
 2. Create a private user and mount namespace, in which the daemon's user is root. `runsc` fails to start if the user keeps its own ID there.
-3. Bind-mount each closure path onto its mount point in `view/`, then remount it read-only, `nosuid` and `nodev`.
-4. Point standard input, output and error at `/dev/null`. The sandbox's first process inherits them, so if one led to a log file, code in the sandbox could fill the host's disk through it. Errors from `runsc` go to `runsc.log` instead.
-5. Exec `runsc run --detach` with a bundle that mounts `view/` at `/nix/store`, read-only and recursive.
+3. Mount a `tmpfs` on `store/` and make it a shared mount, and another on `stage/`.
+4. Read the closure from the daemon. For each path, bind-mount it on `stage/`, remount it read-only, `nosuid` and `nodev`, create an empty directory or file for it in `store/`, and move the mount there. A store path that is a symlink is copied instead.
+5. Run `runsc run --detach` with standard input, output and error pointing at `/dev/null`, and a bundle that mounts `store/` at `/nix/store`, read-only and recursive. The sandbox's first process inherits those descriptors, so if one led to a log file, code in the sandbox could fill the host's disk through it. Errors from `runsc` go to `runsc.log` instead.
+6. Tell the daemon whether that worked, then wait for more store paths to mount, until the daemon closes its standard input.
 
 `runsc run` returns before the sandbox's first process has set up its signal handling. The daemon therefore waits for that process to create `/run/elytra/ready` before it uses the sandbox.
 
 The prototype started a sandbox with 1,011 store paths this way in about 110 ms. The bind mounts exist only in the private namespace, so they disappear with the sandbox. `runsc exec` and `runsc delete` work from outside that namespace.
+
+runsc's gofer and sandbox processes run in namespaces of their own, with copies of the launcher's mounts. Because `store/` is shared, a path mounted there later reaches those copies too, and gVisor sees it at once. Remounting a bind mount read-only doesn't reach the copies, though, which is why each mount is made read-only on `stage/`, which isn't shared, and only then moved into place. A move carries the flags with it. Without that, the copies would be writable wherever the host's `/nix/store` is.
 
 ### OCI bundle
 
@@ -394,7 +400,7 @@ creating ──► ready ◄──► running
 
 A shell is destroyed on request, when it has been idle too long, when it reaches its maximum lifetime, when its client's token is revoked, when its sandbox dies, or when the daemon shuts down. Idle time counts from the end of the last call, so background processes don't keep a shell alive. A waiting or running call does, but not beyond the maximum lifetime.
 
-When a shell is being destroyed, its waiting and running calls fail at once, and it can't be found any more. It counts toward the limits until its sandbox is really gone. If teardown fails, the daemon keeps trying. Teardown is idempotent: kill the cgroup, run `runsc delete --force`, stop the proxy listener, then remove the sandbox directory and cgroup.
+When a shell is being destroyed, its waiting and running calls fail at once, and it can't be found any more. It counts toward the limits until its sandbox is really gone. If teardown fails, the daemon keeps trying. Teardown is idempotent: stop the proxy listener and the launcher, kill the cgroup, run `runsc delete --force`, then remove the sandbox directory and cgroup.
 
 Sandboxes outlive a crashed daemon, so startup cleans up before accepting connections:
 
@@ -447,11 +453,22 @@ Simultaneous requests for the same environment share one build. Builds have a ti
 
 Operators can restrict requests to an allowlist of packages, or disable them.
 
-### Why not install packages inside the sandbox?
+### Adding packages to a running shell
 
-The prototype did run Nix inside gVisor, with a writable overlay and a preloaded Nix database. It isn't in v1 because it needs network access and `--overlay2=all:…`, which discards writes to mounts. Bind-mounting the host's Nix daemon socket is rejected outright: it would let untrusted code drive a daemon outside the sandbox.
+Commands in a shell can run `elytra-install NAME...`, a script in the sandbox's root file system, to ask the daemon for more packages:
 
-An LLM that needs another package creates a new shell. Adding packages to a running shell is a possible later feature.
+1. Every call's `runsc exec` gets one end of a Unix socket pair as descriptor 99, with `--pass-fd`. The command and what it starts inherit it. The daemon closes its end when the call ends, so a background process that tries later gets an error.
+2. The script sends `install` and the names, on one line. Concurrent runs in a call take turns, with a lock directory named after the call, because the answers come back on the same socket.
+3. The daemon checks the names like those of `create_shell`, and prepares an environment with the shell's packages and the new ones. The operator's policy, the limit on the number of packages and the binary cache apply as usual.
+4. The launcher mounts the new environment's closure, apart from the paths the sandbox has. They appear at once, read-only, as [described above](#store-view).
+5. The daemon makes the new environment the shell's. Later calls start from it, and the earlier ones stay in use until the shell ends, because their paths are still mounted and may be in use.
+6. The script points `/nix/var/nix/profiles/default`, whose `bin` comes first in `PATH`, to the new environment. Every process in the sandbox then finds the new programs, including those that were already running. The environment's own `bin` stays in `PATH` after the profile, so that Elytra's scripts work if the profile is deleted.
+
+The answer is two lines: `ok` and the environment's store path, or `error`, and then a message. A request may take minutes, because of downloads, within the call's timeout. If the call ends first, the download carries on, so trying again later is quick.
+
+Code in a sandbox can send any request through the socket, and can do so instead of `elytra-install`, but it can't ask for anything that `create_shell` doesn't offer. Requests are limited to 16 KiB, are answered one at a time and only during a call, and each line gets exactly one answer.
+
+Installing packages with Nix inside the sandbox was considered too. The prototype did run Nix inside gVisor, with a writable overlay and a preloaded Nix database. It needs network access and `--overlay2=all:…`, which discards writes to mounts, and it would download into each sandbox's disk instead of sharing the host's store. Bind-mounting the host's Nix daemon socket is rejected outright: it would let untrusted code drive a daemon outside the sandbox.
 
 ## Network
 
@@ -549,7 +566,7 @@ elytra/
 │   ├── mcp.rs              tool definitions and error mapping
 │   ├── manager.rs          registry, ownership, expiry
 │   ├── environment.rs      Nix builds and GC roots
-│   ├── runtime/            bundle, launch, shell, output, cgroup, runsc commands
+│   ├── runtime/            bundle, launch and its keeper, shell, output, cgroup, runsc commands
 │   ├── proxy.rs
 │   └── doctor.rs
 └── tests/                  integration tests
@@ -593,6 +610,8 @@ Security tests must each show that an attack fails. Tests are named by file and 
 | Rebind an allowlisted name to a local address after the proxy checked it | `proxy::tests::names_are_resolved_once_and_the_checked_address_is_used`, `proxy::tests::names_with_special_use_addresses_are_refused` |
 | Use a redirect from an allowlisted host to reach another one | `proxy::tests::redirects_are_not_followed` |
 | Pass Nix syntax, path traversal and leading dashes as package names | `environment::rejects_anything_else`, the property test `environment::anything_accepted_is_a_plain_attribute_path`, `environment::rejects_unusable_packages` |
+| Send malformed, long or unknown requests for packages from a sandbox, or send one after the call ended | `manager::tests::bad_requests_change_nothing`, `manager::tests::channels_close_with_their_call`, `daemon::commands_can_add_packages` |
+| Write to store paths that were added to a running sandbox | `daemon::commands_can_add_packages` |
 | Find daemon environment variables inside a sandbox | `mcp::sandboxes_reach_neither_the_daemon_nor_its_environment`, `runtime::the_host_is_out_of_reach` |
 | Break the wrapper that runs commands and saves their state | The property test `shell::arbitrary_commands_do_not_break_the_shell`, and the other tests in `shell` |
 | Take the daemon's port, or a socket it passes on | `service` checks that only systemd and the daemon hold the port, and `mcp::uses_the_socket_from_systemd_and_keeps_it_from_sandboxes` that the socket is close-on-exec |
@@ -607,6 +626,7 @@ Each threat in the [threat model](#threat-model) is covered as follows:
 | Reaching local services or the internet | `runtime::the_host_is_out_of_reach`, `mcp::sandboxes_reach_neither_the_daemon_nor_its_environment`, `mcp::the_proxy_reaches_only_allowed_hosts`, `proxy::tests` |
 | Exhausting memory, CPU, processes or disk | `service`, `runtime::disk_use_is_limited`, `shell::large_output_is_truncated`, `shell::timeouts_kill_everything_the_command_started`, `manager::tests::the_number_of_shells_is_limited` |
 | Running code on the host through Nix | The package name tests above, and `environment::refuses_packages_that_are_not_cached` |
+| Asking for packages from inside a sandbox | `manager::tests::bad_requests_change_nothing`, `daemon::commands_can_add_packages` |
 | Another local user or process calling the server | `http::requests_need_a_valid_token`, `http::unauthenticated_bodies_are_not_read`, `service` |
 | A web page calling the server, including by DNS rebinding | `http::foreign_hosts_and_origins_are_refused`, `http::an_empty_origin_list_refuses_every_origin` |
 | Another client using someone's shell | `http::shells_belong_to_their_client`, `runtime::tests::ids_are_random_and_safe_in_paths` |
@@ -702,6 +722,8 @@ Checked with a prototype using a recent nixpkgs `gvisor` package. Step reference
 | Rootless `runsc` starts a sandbox from a Nix closure | Verified, on systrap and KVM, by integration tests |
 | Mounting each path separately fails at about 256 mounts | Verified |
 | Single-mount store view, with exec and delete from outside | Verified with 1,011 paths, and by an integration test with more than 300 |
+| Store paths mounted after the sandbox started reach it, read-only, if the view is shared and mounts are moved into it | Verified with a prototype, which also showed that a remount doesn't reach the copies, and by an integration test |
+| `runsc exec --pass-fd` gives a command a host socket that it can read and write | Verified, by an integration test |
 | Saved working directory, variables and exit codes | Verified, by integration tests |
 | Killing the client leaves the command running; the kill sequence stops it | Verified, by integration tests |
 | Disk-backed overlay enforces its size limit | Verified, by an integration test |

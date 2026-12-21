@@ -3,9 +3,10 @@
 
 use std::{
     fmt, fs,
+    io::{self, Write},
     net::TcpListener,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
 };
 
 use crate::{
@@ -135,20 +136,10 @@ fn runsc() -> Check {
 fn user_namespaces(launcher: &Path) -> Check {
     const NAME: &str = "user namespaces";
     let result = (|| -> Result<(), String> {
-        let view = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let store_path = Path::new(RUNSC)
-            .strip_prefix("/nix/store")
-            .ok()
-            .and_then(|path| path.iter().next())
-            .ok_or("runsc isn't in the Nix store")?;
-        fs::create_dir(view.path().join(store_path)).map_err(|error| error.to_string())?;
-        let output = Command::new(launcher)
-            .args(["__launch", "--view"])
-            .arg(view.path())
-            .args(["--", RUNSC, "--version"])
-            .output()
-            .map_err(|error| error.to_string())?;
-        if output.status.success() {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let output =
+            launch_runsc_version(launcher, directory.path()).map_err(|error| error.to_string())?;
+        if output.status.success() && output.stdout == b"ok\n" {
             Ok(())
         } else {
             Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
@@ -170,6 +161,32 @@ fn user_namespaces(launcher: &Path) -> Check {
             ),
         ),
     }
+}
+
+/// Has `__launch` mount runsc's store path in `directory` and run
+/// `runsc --version`, as a sandbox would start.
+pub fn launch_runsc_version(launcher: &Path, directory: &Path) -> io::Result<Output> {
+    let store = directory.join("store");
+    let stage = directory.join("stage");
+    fs::create_dir(&store)?;
+    fs::create_dir(&stage)?;
+    let store_path: PathBuf = Path::new(RUNSC).iter().take(4).collect();
+    let mut child = Command::new(launcher)
+        .arg("__launch")
+        .arg("--store")
+        .arg(&store)
+        .arg("--stage")
+        .arg(&stage)
+        .args(["--", RUNSC, "--version"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // It exits when its input ends, after the first request.
+        let _ = writeln!(stdin, "{}\n", store_path.display());
+    }
+    child.wait_with_output()
 }
 
 fn kvm() -> Check {

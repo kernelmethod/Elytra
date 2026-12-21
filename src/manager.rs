@@ -6,13 +6,18 @@
 //! sandbox dies.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt,
+    future::pending,
+    os::{fd::OwnedFd, unix::net::UnixStream as StdUnixStream},
+    path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
 use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
     sync::{Mutex as AsyncMutex, OwnedMutexGuard, oneshot, watch},
     time::{Instant, sleep, timeout},
 };
@@ -46,14 +51,23 @@ pub trait Backend: Send + Sync + 'static {
     ) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
     /// Runs a command until it ends or `cancelled` completes. The future is
-    /// dropped only if the sandbox is about to be destroyed.
+    /// dropped only if the sandbox is about to be destroyed. The command gets
+    /// `channel`, through which it can ask for packages.
     fn run(
         &self,
         id: &SandboxId,
         environment: &Environment,
         command: &ShellCommand,
         cancelled: impl Future<Output = ()> + Send,
+        channel: OwnedFd,
     ) -> impl Future<Output = Result<CommandResult, RuntimeError>> + Send;
+
+    /// Makes the store paths of `environment` available in a running sandbox.
+    fn add(
+        &self,
+        id: &SandboxId,
+        environment: &Environment,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send;
 
     /// Destroys a sandbox in any state, even if it never existed.
     fn destroy(&self, id: &SandboxId) -> impl Future<Output = Result<(), RuntimeError>> + Send;
@@ -88,8 +102,15 @@ impl Backend for SandboxBackend {
         environment: &Environment,
         command: &ShellCommand,
         cancelled: impl Future<Output = ()> + Send,
+        channel: OwnedFd,
     ) -> Result<CommandResult, RuntimeError> {
-        self.runtime.run(id, environment, command, cancelled).await
+        self.runtime
+            .run(id, environment, command, cancelled, channel)
+            .await
+    }
+
+    async fn add(&self, id: &SandboxId, environment: &Environment) -> Result<(), RuntimeError> {
+        self.runtime.add(id, environment).await
     }
 
     async fn destroy(&self, id: &SandboxId) -> Result<(), RuntimeError> {
@@ -165,6 +186,32 @@ pub enum ManagerError {
     Runtime(Arc<RuntimeError>),
     #[error("the request was interrupted")]
     Interrupted,
+}
+
+/// The longest request through a call's channel, in bytes. It fits more than
+/// [`MAX_REQUESTED`](crate::environment::MAX_REQUESTED) of the longest names.
+const MAX_REQUEST: usize = 16 * 1024;
+
+/// Makes the two ends of a call's channel: one for the daemon, one for the
+/// sandbox.
+fn channel() -> Result<(UnixStream, OwnedFd), ManagerError> {
+    let failed = |error: std::io::Error| {
+        tracing::error!(%error, "couldn't create a channel for a call");
+        ManagerError::from(RuntimeError::Failed("run the command"))
+    };
+    let (ours, theirs) = StdUnixStream::pair().map_err(failed)?;
+    ours.set_nonblocking(true).map_err(failed)?;
+    Ok((UnixStream::from_std(ours).map_err(failed)?, theirs.into()))
+}
+
+/// Messages through a call's channel have to fit on a line.
+fn one_line(error: &impl fmt::Display) -> String {
+    error.to_string().replace(['\n', '\r'], " ")
+}
+
+fn list<'a>(names: impl IntoIterator<Item = &'a PackageName>) -> String {
+    let names: Vec<_> = names.into_iter().map(PackageName::as_str).collect();
+    names.join(", ")
 }
 
 fn own_expiry(next: Option<Duration>) -> String {
@@ -244,6 +291,11 @@ struct Entry {
     shell: Arc<Shell>,
     /// Set once the shell is open. Keeps the environment in use.
     environment: Option<Arc<Environment>>,
+    /// The packages that the client asked for, which `environment` has.
+    packages: BTreeSet<PackageName>,
+    /// The environments the shell had before packages were added to it. Their
+    /// store paths are still mounted, and may still be in use.
+    earlier: Vec<Arc<Environment>>,
     /// Calls that are waiting or running.
     calls: usize,
     /// When the last call ended.
@@ -388,10 +440,18 @@ impl<B: Backend> Manager<B> {
                 .min(self.0.max_timeout),
         };
 
+        let (ours, theirs) = channel()?;
+
         let (mut sender, receiver) = oneshot::channel();
         let manager = self.clone();
         tokio::spawn(async move {
             let shell = Arc::clone(&call.shell);
+            // This ends when the command and everything it started have let go
+            // of the channel, or with the call.
+            let requests = async {
+                manager.answer_requests(&shell, ours).await;
+                pending().await
+            };
             let result = tokio::select! {
                 biased;
                 reason = shell.closing() => Err(ManagerError::Closed(reason)),
@@ -400,6 +460,7 @@ impl<B: Backend> Manager<B> {
                     &call.environment,
                     &command,
                     sender.closed(),
+                    theirs,
                 ) => match result {
                     Err(error @ (RuntimeError::SandboxDied | RuntimeError::LimitExceeded(_))) => {
                         manager.close(&shell, CloseReason::Died);
@@ -407,6 +468,7 @@ impl<B: Backend> Manager<B> {
                     }
                     result => result.map_err(Into::into),
                 },
+                result = requests => result,
             };
             drop(turn);
             drop(call);
@@ -521,6 +583,8 @@ impl<B: Backend> Manager<B> {
             Entry {
                 shell: Arc::clone(&shell),
                 environment: None,
+                packages: BTreeSet::new(),
+                earlier: Vec::new(),
                 calls: 0,
                 idle_since: now,
                 created: now,
@@ -559,10 +623,106 @@ impl<B: Backend> Manager<B> {
         let entry = registry.shells.get_mut(&shell.id);
         let entry = entry.ok_or(ManagerError::Interrupted)?;
         entry.environment = Some(environment);
+        entry.packages = packages.iter().cloned().collect();
         entry.idle_since = Instant::now();
         shell.phase.send_replace(Phase::Open);
         tracing::info!(id = %shell.id, client = %shell.client, "created a shell");
         Ok(())
+    }
+
+    /// Answers the requests that a call's commands send through `channel`, one
+    /// at a time, until it closes. Any command can send anything, so nothing
+    /// here trusts the requests.
+    async fn answer_requests(&self, shell: &Shell, channel: UnixStream) {
+        let (reader, mut writer) = channel.into_split();
+        let mut reader = BufReader::new(reader);
+        loop {
+            let mut line = Vec::new();
+            let limit = u64::try_from(MAX_REQUEST).unwrap_or(u64::MAX);
+            let Ok(read) = (&mut reader).take(limit).read_until(b'\n', &mut line).await else {
+                return;
+            };
+            if read == 0 {
+                return;
+            }
+            let complete = line.pop() == Some(b'\n');
+            let answer = if complete {
+                match self.answer(shell, &line).await {
+                    Ok((path, message)) => format!("ok {}\n{message}\n", path.display()),
+                    Err(message) => format!("error\n{message}\n"),
+                }
+            } else {
+                // The rest of the line would be taken for another request.
+                format!("error\nthe request is longer than {MAX_REQUEST} bytes\n")
+            };
+            if writer.write_all(answer.as_bytes()).await.is_err() || !complete {
+                return;
+            }
+        }
+    }
+
+    /// Answers one request: `install` and package names. Returns the store path
+    /// of the shell's environment and a message, which has no line breaks.
+    async fn answer(&self, shell: &Shell, request: &[u8]) -> Result<(PathBuf, String), String> {
+        let request = String::from_utf8_lossy(request);
+        let mut words = request.split_ascii_whitespace();
+        if words.next() != Some("install") {
+            return Err("unknown request".into());
+        }
+        let names = words
+            .map(str::parse)
+            .collect::<Result<BTreeSet<PackageName>, _>>()
+            .map_err(|error| one_line(&error))?;
+        if names.is_empty() {
+            return Err("name at least one package".into());
+        }
+
+        let (current, mut packages) = {
+            let registry = self.0.registry();
+            let entry = registry.shells.get(&shell.id);
+            let entry = entry.ok_or_else(|| ManagerError::ShellNotFound.to_string())?;
+            let current = entry.environment.clone();
+            (
+                current.ok_or("the shell isn't ready")?,
+                entry.packages.clone(),
+            )
+        };
+        let new: Vec<_> = names.difference(&packages).cloned().collect();
+        packages.extend(new.iter().cloned());
+        let requested: Vec<_> = packages.iter().cloned().collect();
+        let environment = self
+            .0
+            .backend
+            .prepare(&requested)
+            .await
+            .map_err(|error| one_line(&error))?;
+        if environment.id == current.id {
+            return Ok((
+                current.path.clone(),
+                format!("already in this shell: {}", list(&names)),
+            ));
+        }
+        self.0
+            .backend
+            .add(&shell.id, &environment)
+            .await
+            .map_err(|error| one_line(&error))?;
+
+        let mut registry = self.0.registry();
+        let entry = registry.shells.get_mut(&shell.id);
+        let entry = entry.ok_or_else(|| ManagerError::ShellNotFound.to_string())?;
+        // Another call can't have changed it, because calls take turns.
+        if let Some(earlier) = entry.environment.replace(Arc::clone(&environment)) {
+            entry.earlier.push(earlier);
+        }
+        entry.packages = packages;
+        tracing::info!(
+            id = %shell.id,
+            client = %shell.client,
+            packages = list(&new),
+            "added packages to a shell"
+        );
+        Ok((environment.path.clone(), format!("added {}", list(&new))))
     }
 
     /// Finds a client's shell. Another client's is as good as none.

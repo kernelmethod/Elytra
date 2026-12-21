@@ -14,6 +14,7 @@
 use std::{
     collections::BTreeSet,
     net::SocketAddr,
+    os::fd::OwnedFd,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -66,7 +67,6 @@ impl Backend for Fake {
             id: "environment".into(),
             path: "/environment".into(),
             closure: Vec::new(),
-            view: "/view".into(),
         }))
     }
 
@@ -87,6 +87,7 @@ impl Backend for Fake {
         _environment: &Environment,
         command: &ShellCommand,
         cancelled: impl Future<Output = ()> + Send,
+        _channel: OwnedFd,
     ) -> Result<CommandResult, RuntimeError> {
         let text = command.command.clone();
         let seconds = text
@@ -112,6 +113,10 @@ impl Backend for Fake {
             duration: Duration::from_secs(seconds),
             cwd: "/workspace".into(),
         })
+    }
+
+    async fn add(&self, _id: &SandboxId, _environment: &Environment) -> Result<(), RuntimeError> {
+        Ok(())
     }
 
     async fn destroy(&self, id: &SandboxId) -> Result<(), RuntimeError> {

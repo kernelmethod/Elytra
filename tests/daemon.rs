@@ -141,6 +141,83 @@ async fn cleans_up_after_a_crash() {
 }
 
 #[tokio::test]
+async fn commands_can_add_packages() {
+    let Some(setup) = Setup::new("") else {
+        return;
+    };
+    let daemon = setup.start().await;
+    let manager = daemon.manager();
+    let shell = manager.create(&client(), &[], &[]).await.unwrap();
+    let shell = shell.as_str();
+
+    // The package works at once, in the same command. The background process
+    // tries after the call has ended.
+    let result = run(
+        manager,
+        shell,
+        "(sleep 2; elytra-install tree > /workspace/late 2>&1; echo $? >> /workspace/late) &
+         command -v jq || echo none
+         elytra-install jq && jq -n '1 + 1' && command -v jq",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result.stdout.text,
+        "none\nelytra-install: added jq\n2\n/nix/var/nix/profiles/default/bin/jq\n",
+        "{}",
+        result.stderr.text
+    );
+
+    // Later commands have it, and its files are as read-only as the rest.
+    let result = run(
+        manager,
+        shell,
+        "jq --version | cut -c1-3
+         elytra-install jq
+         store=$(readlink -f /nix/var/nix/profiles/default)
+         touch \"$store/new\" \"$(readlink -f \"$(command -v jq)\")\" || echo read-only",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result.stdout.text, "jq-\nelytra-install: already in this shell: jq\nread-only\n",
+        "{}",
+        result.stderr.text
+    );
+
+    // Mistakes are explained.
+    let result = run(
+        manager,
+        shell,
+        "elytra-install no-such-package; echo $?; elytra-install 'a b'; echo $?",
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.stdout.text, "1\n2\n");
+    assert!(
+        result
+            .stderr
+            .text
+            .contains("nixpkgs has no packages with these names: no-such-package"),
+        "{}",
+        result.stderr.text
+    );
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let result = run(manager, shell, "cat /workspace/late; command -v tree")
+        .await
+        .unwrap();
+    assert_eq!(
+        result.stdout.text,
+        "elytra-install: preparing tree\n\
+         elytra-install: Elytra stopped answering; the call may have ended\n1\n"
+    );
+
+    daemon.shut_down().await;
+    setup.assert_no_sandboxes();
+}
+
+#[tokio::test]
 async fn only_one_daemon_can_use_a_state_directory() {
     let Some(setup) = Setup::new("") else {
         return;

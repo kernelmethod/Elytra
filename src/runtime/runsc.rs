@@ -2,6 +2,7 @@
 
 use std::{
     ffi::OsString,
+    os::fd::{AsRawFd, BorrowedFd},
     path::{Path, PathBuf},
     process::{Output, Stdio},
 };
@@ -9,7 +10,10 @@ use std::{
 use serde::{Deserialize, Deserializer};
 use tokio::process::Command;
 
-use super::{RuntimeError, SandboxId, bundle::AWAIT_INIT};
+use super::{
+    RuntimeError, SandboxId,
+    bundle::{AWAIT_INIT, INSTALL_FD},
+};
 use crate::config::{ByteSize, Platform};
 
 /// The pinned `runsc`.
@@ -117,18 +121,40 @@ impl Runsc {
     }
 
     /// Prepares the command described by a file. Its process ID in the sandbox
-    /// is written to `pid_file` if it starts.
+    /// is written to `pid_file` if it starts. It gets `channel` as descriptor
+    /// [`INSTALL_FD`], which only stays open in the daemon while the command
+    /// does.
     ///
     /// Other users on the host can see command lines, so this is the way to run
     /// anything that comes from a client.
-    pub(super) fn exec_file(&self, id: &SandboxId, process: &Path, pid_file: &Path) -> Command {
+    pub(super) fn exec_file(
+        &self,
+        id: &SandboxId,
+        process: &Path,
+        pid_file: &Path,
+        channel: BorrowedFd<'_>,
+    ) -> Command {
         let mut command = self.command();
+        let channel = channel.as_raw_fd();
         command
             .args(["exec", "--process"])
             .arg(process)
             .arg("--internal-pid-file")
             .arg(pid_file)
+            .arg(format!("--pass-fd={channel}:{INSTALL_FD}"))
             .arg(id.as_str());
+        // runsc has to inherit the descriptor. Clearing the flag only in the
+        // child keeps it from reaching other programs that start meanwhile.
+        #[expect(unsafe_code)]
+        // SAFETY: this only makes a system call, which is safe after `fork`. The
+        // descriptor stays open until the command has started.
+        unsafe {
+            command.pre_exec(move || {
+                let channel = BorrowedFd::borrow_raw(channel);
+                rustix::io::fcntl_setfd(channel, rustix::io::FdFlags::empty())?;
+                Ok(())
+            });
+        }
         command
     }
 

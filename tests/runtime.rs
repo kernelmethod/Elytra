@@ -73,7 +73,6 @@ async fn the_host_is_out_of_reach() {
         (Path::new(RUNSC), false),
         (Path::new(ELYTRA), false),
         (state, false),
-        (&fixture.environment.view, false),
     ] {
         assert!(path.exists(), "{path:?}");
         let output = fixture
@@ -241,7 +240,6 @@ async fn the_store_is_read_only() {
     assert!(stderr.contains("Read-only file system"), "{stderr}");
 
     assert!(!Path::new("/nix/store/new").exists());
-    assert!(!fixture.environment.view.join("new").exists());
     assert!(fixture.environment.path.join("bin/bash").exists());
 
     fixture.runtime.destroy(&id).await.unwrap();
@@ -444,10 +442,10 @@ async fn failed_starts_leave_nothing_behind() {
     // The launcher is missing, a store path can't be mounted, and runsc can't
     // find the first process's program.
     let missing_launcher = runtime(state, "/does/not/exist");
-    let view = state.join("broken-view");
-    fs::create_dir_all(view.join("no-such-store-path")).unwrap();
-    let broken_view = Environment {
-        view,
+    let mut broken_closure = fixture.environment.closure.clone();
+    broken_closure.push("/nix/store/no-such-store-path".into());
+    let broken_closure = Environment {
+        closure: broken_closure,
         ..(*fixture.environment).clone()
     };
     let broken_path = Environment {
@@ -456,7 +454,7 @@ async fn failed_starts_leave_nothing_behind() {
     };
     for (runtime, environment) in [
         (&missing_launcher, &*fixture.environment),
-        (&fixture.runtime, &broken_view),
+        (&fixture.runtime, &broken_closure),
         (&fixture.runtime, &broken_path),
     ] {
         let error = runtime
