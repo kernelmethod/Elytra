@@ -167,7 +167,7 @@ The first use of a package set may take a while because packages are downloaded.
 |---|---|---|
 | `shell_id` | string | From `create_shell` |
 | `command` | string | Run by bash; at most 64 KiB |
-| `timeout_ms` | integer, optional | Default 120,000; capped by configuration |
+| `timeout_seconds` | integer, optional | Default 120; capped by configuration |
 | `stdin` | string, optional | Empty by default |
 
 Returns:

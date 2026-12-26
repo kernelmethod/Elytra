@@ -133,8 +133,8 @@ struct LimitsInfo {
     cpus: f64,
     tasks: u32,
     disk_bytes: u64,
-    default_timeout_ms: u64,
-    max_timeout_ms: u64,
+    default_timeout_seconds: u64,
+    max_timeout_seconds: u64,
     output_bytes_per_stream: usize,
 }
 
@@ -144,7 +144,7 @@ struct LimitsInfo {
 struct RunCommand {
     shell_id: String,
     command: String,
-    timeout_ms: Option<u64>,
+    timeout_seconds: Option<u64>,
     #[serde(default)]
     stdin: String,
 }
@@ -244,8 +244,8 @@ impl<B: Backend> Handler<B> {
                 cpus: limits.cpus,
                 tasks: limits.tasks,
                 disk_bytes: limits.disk.bytes(),
-                default_timeout_ms: milliseconds(limits.default_timeout),
-                max_timeout_ms: milliseconds(limits.max_timeout),
+                default_timeout_seconds: whole_seconds(limits.default_timeout),
+                max_timeout_seconds: whole_seconds(limits.max_timeout),
                 output_bytes_per_stream: KEEP_OUTPUT,
             },
             idle_timeout: config.sandbox.idle_timeout,
@@ -321,14 +321,14 @@ impl<B: Backend> Handler<B> {
         client: &ClientId,
         arguments: RunCommand,
     ) -> Result<CommandOutput, ToolError> {
-        if arguments.timeout_ms == Some(0) {
-            let message = "`timeout_ms` must be greater than zero";
+        if arguments.timeout_seconds == Some(0) {
+            let message = "`timeout_seconds` must be greater than zero";
             return Err(ToolError::new("invalid_argument", message));
         }
         let request = CommandRequest {
             command: arguments.command,
             stdin: arguments.stdin,
-            timeout: arguments.timeout_ms.map(Duration::from_millis),
+            timeout: arguments.timeout_seconds.map(Duration::from_secs),
         };
         let shell = &arguments.shell_id;
         let result = self.manager.run(client, shell, request).await?;
@@ -408,6 +408,13 @@ fn describe_mounts(mounts: &BTreeMap<String, HostMount>) -> String {
 
 fn milliseconds(duration: Duration) -> u64 {
     duration.as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+/// Rounds up, so that a limit of less than a second isn't reported as zero.
+fn whole_seconds(duration: Duration) -> u64 {
+    duration
+        .as_secs()
+        .saturating_add(u64::from(duration.subsec_nanos() > 0))
 }
 
 /// Arguments that some clients add to every tool call on their own. The LLM
@@ -543,7 +550,7 @@ fn tools(mounts: &BTreeMap<String, HostMount>) -> Vec<Tool> {
             "create_shell",
             "Create a Linux shell in a new sandbox and return its `shell_id`, which the other \
              tools need. Request the packages you need. To add more later, run \
-             `elytra-install NAME...` in the shell, with a long enough `timeout_ms` for the \
+             `elytra-install NAME...` in the shell, with a long enough `timeout_seconds` for the \
              download. Common command-line tools are always there. \
              The result lists the shell's packages, limits and network access. If `network` is \
              \"proxy\", HTTPS to `allowed_hosts` works through the proxy that $HTTPS_PROXY \
@@ -575,8 +582,8 @@ fn tools(mounts: &BTreeMap<String, HostMount>) -> Vec<Tool> {
                         "cpus": { "type": "number" },
                         "tasks": count(),
                         "disk_bytes": count(),
-                        "default_timeout_ms": count(),
-                        "max_timeout_ms": count(),
+                        "default_timeout_seconds": count(),
+                        "max_timeout_seconds": count(),
                         "output_bytes_per_stream": count(),
                     },
                 },
@@ -612,11 +619,12 @@ fn tools(mounts: &BTreeMap<String, HostMount>) -> Vec<Tool> {
                     "maxLength": MAX_COMMAND,
                     "description": "Run by bash. At most 64 KiB; use `stdin` for longer data",
                 },
-                "timeout_ms": {
+                "timeout_seconds": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": "When to kill the command, along with everything it started. \
-                                    `create_shell` returns the default and the maximum",
+                    "description": "Seconds until the command is killed, along with everything \
+                                    it started. `create_shell` returns the default and the \
+                                    maximum",
                 },
                 "stdin": {
                     "type": "string",
@@ -707,8 +715,8 @@ mod tests {
             cpus: 1.0,
             tasks: 1,
             disk_bytes: 1,
-            default_timeout_ms: 1,
-            max_timeout_ms: 1,
+            default_timeout_seconds: 1,
+            max_timeout_seconds: 1,
             output_bytes_per_stream: 1,
         };
         let created = CreatedShell {
@@ -769,6 +777,14 @@ mod tests {
     }
 
     #[test]
+    fn timeouts_are_reported_in_whole_seconds() {
+        assert_eq!(whole_seconds(Duration::from_secs(120)), 120);
+        assert_eq!(whole_seconds(Duration::from_millis(1500)), 2);
+        assert_eq!(whole_seconds(Duration::from_millis(1)), 1);
+        assert_eq!(whole_seconds(Duration::MAX), u64::MAX);
+    }
+
+    #[test]
     fn arguments_are_checked() {
         let parse_command = |value: Value| {
             parse::<RunCommand>(value.as_object().unwrap().clone())
@@ -776,7 +792,8 @@ mod tests {
                 .map_err(|error| (error.code, error.message))
         };
         assert!(parse_command(json!({ "shell_id": "a", "command": "b" })).is_ok());
-        let complete = json!({ "shell_id": "a", "command": "b", "timeout_ms": 1, "stdin": "" });
+        let complete =
+            json!({ "shell_id": "a", "command": "b", "timeout_seconds": 1, "stdin": "" });
         assert!(parse_command(complete).is_ok());
         for (arguments, expected) in [
             (json!({ "shell_id": "a" }), "missing field `command`"),
@@ -785,7 +802,7 @@ mod tests {
                 "unknown field `cwd`",
             ),
             (
-                json!({ "shell_id": "a", "command": "b", "timeout_ms": -1 }),
+                json!({ "shell_id": "a", "command": "b", "timeout_seconds": -1 }),
                 "invalid value",
             ),
         ] {

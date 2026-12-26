@@ -614,7 +614,7 @@ async fn mistakes_get_tool_errors() {
         ("shell", json!({ "shell_id": shell }), "invalid_argument"),
         (
             "shell",
-            json!({ "shell_id": shell, "command": "a", "timeout_ms": 0 }),
+            json!({ "shell_id": shell, "command": "a", "timeout_seconds": 0 }),
             "invalid_argument",
         ),
         (

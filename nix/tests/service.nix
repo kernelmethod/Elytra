@@ -108,7 +108,7 @@ pkgs.testers.runNixOSTest {
 
 
     def run(shell, command):
-        arguments = {"shell_id": shell, "command": command, "timeout_ms": 300000}
+        arguments = {"shell_id": shell, "command": command, "timeout_seconds": 300}
         return call("shell", arguments, alice)
 
 
